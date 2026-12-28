@@ -140,7 +140,7 @@ export default function SubscriptionPicker({
         setProbingIds(new Set(batch.map((item) => item.id)));
         try {
           const results = await api.sourceProbeSubscription(
-            batch.map(({ id, name, api: url }) => ({ id, name, api: url })),
+            batch.map(({ id, name, api: url, kind }) => ({ id, name, api: url, kind })),
           );
           if (probeRunRef.current !== runId) return;
           setProbes((prev) => {
@@ -203,7 +203,7 @@ export default function SubscriptionPicker({
     stopProbe();
     const chosen = preview.items
       .filter((item) => selected.has(item.id))
-      .map(({ id, name, api: url }) => ({ id, name, api: url }));
+      .map(({ id, name, api: url, kind }) => ({ id, name, api: url, kind }));
     if (chosen.length) void onConfirm(chosen);
   };
 

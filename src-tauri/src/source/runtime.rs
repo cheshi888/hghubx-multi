@@ -558,7 +558,10 @@ async fn host_http_request_raw(
     }
 
     let mut current = crate::network_policy::parse_target(raw_url)?;
-    if current.scheme() != "https" && crate::network_policy::strict_security() {
+    // User explicitly imported http source/live origins are allowed; private IPs still blocked by parse_target/DNS policy.
+    let http_explicitly_allowed = allowed_origins.is_none()
+        || allowed_origins.is_some_and(|origins| origin_allowed(&current, origins));
+    if current.scheme() != "https" && crate::network_policy::strict_security() && !http_explicitly_allowed {
         return Err("SEC_POLICY_HTTPS_ONLY".into());
     }
     if let Some(origins) = allowed_origins {
@@ -590,7 +593,7 @@ async fn host_http_request_raw(
             .host_str()
             .ok_or_else(|| "SRC_RUNTIME: URL missing host".to_string())?
             .to_string();
-        if current.scheme() != "https" && strict {
+        if current.scheme() != "https" && strict && !http_explicitly_allowed {
             return Err("SEC_POLICY_HTTPS_ONLY".into());
         }
         let is_idempotent = matches!(active_method.as_str(), "GET" | "HEAD");

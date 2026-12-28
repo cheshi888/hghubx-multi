@@ -1547,7 +1547,7 @@ fn validate_origin_list(
         }
         let parsed = crate::network_policy::parse_target(raw)
             .map_err(|e| crate::i18n_err::fmt3("error.sourceFieldInvalidUrl", label, raw, e))?;
-        if parsed.scheme() != "https" {
+        if parsed.scheme() != "https" && parsed.scheme() != "http" {
             return Err(crate::i18n_err::fmt2(
                 "error.sourceFieldHttpsOnly",
                 label,

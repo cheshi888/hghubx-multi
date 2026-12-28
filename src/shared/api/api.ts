@@ -1137,6 +1137,7 @@ export type SubscriptionSitePreview = {
   name: string;
   api: string;
   origin: string;
+  kind?: string;
   installed: boolean;
 };
 
@@ -1198,6 +1199,7 @@ export type SubscriptionSiteInput = {
   id?: string;
   name: string;
   api: string;
+  kind?: string;
 };
 
 export type SubscriptionProbeResult = {

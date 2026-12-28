@@ -1,0 +1,49 @@
+name: iOS Multi Release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux deps
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev patchelf libayatana-appindicator3-dev
+      - name: Rust subscription tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib subscription -- --nocapture
+  ios:
+    needs: [test]
+    runs-on: xcode-27
+    timeout-minutes: 60
+    env:
+      HGHUBX_SKIP_TYPECHECK: "1"
+      APPLE_DEVELOPMENT_TEAM: "ABCDE12345"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode
+        run: bash scripts/select-xcode-27.sh
+      - uses: ./.github/actions/setup-node-pnpm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: ./.github/actions/setup-ios-project
+      - name: Build unsigned IPA
+        env:
+          APP_VERSION: "3.11.0"
+        run: bash scripts/build-ios-unsigned.sh "$APP_VERSION" && ls -lh artifacts/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios
+          path: artifacts/*.ipa
+          if-no-files-found: error
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" artifacts/*.ipa --title "HGhubX Multi $GITHUB_REF_NAME" --notes "非官方修改版：TVBox type0 XML + type1 JSON 多源、lives、txt/m3u 直播、单 m3u8。出处与免责见 README。" || gh release upload "$GITHUB_REF_NAME" artifacts/*.ipa --clobber

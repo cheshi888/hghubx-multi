@@ -13,7 +13,7 @@ use super::runtime::{
 use super::share_link::emit_transfer_progress;
 use super::store::{CatalogSourceRecord, InstalledSourceSummary, SourceStateSnapshot};
 use super::subscription::{
-    build_maccms_package, parse_subscription, probe_maccms_channels, probe_maccms_site,
+    build_maccms_package, parse_subscription, probe_maccms_channels, probe_subscription_site,
     SubscriptionPreview, SubscriptionProbeResult, SubscriptionSiteInput, MAX_SUBSCRIPTION_ITEMS,
 };
 use super::verify::{verify_package, SignatureInfo};
@@ -222,6 +222,14 @@ async fn resolve_raw_input_with_progress(
             && expand_import_urls(&inner).is_none()
         {
             return Ok(inner);
+        }
+    }
+    {
+        let lower = trimmed.to_ascii_lowercase();
+        let path_part = lower.split(['?', '#']).next().unwrap_or("");
+        if (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+            && (path_part.ends_with(".txt") || path_part.ends_with(".m3u") || path_part.ends_with(".m3u8")) {
+            return Ok(trimmed.to_string());
         }
     }
     if let Some(urls) = expand_import_urls(trimmed) {
@@ -964,9 +972,10 @@ pub async fn source_probe_subscription(
         let permit_sem = Arc::clone(&sem);
         let id = site.id.unwrap_or_else(|| site.api.clone());
         let api = site.api;
+        let kind = site.kind.unwrap_or_else(|| "maccms-json".into());
         join_set.spawn(async move {
             let _permit = permit_sem.acquire_owned().await.ok();
-            (idx, probe_maccms_site(id, &api).await)
+            (idx, probe_subscription_site(id, &api, &kind).await)
         });
     }
     let mut out = Vec::new();
@@ -1006,7 +1015,7 @@ pub async fn source_import_subscription(
         join_set.spawn(async move {
             let _permit = permit_sem.acquire_owned().await.ok();
             let catalog = match crate::network_policy::parse_target(site.api.trim()) {
-                Ok(parsed) if parsed.scheme() == "https" => {
+                Ok(parsed) if parsed.scheme() == "https" && site.kind.as_deref().unwrap_or("maccms-json") == "maccms-json" => {
                     let origin = parsed.origin().ascii_serialization();
                     probe_maccms_channels(site.api.trim(), &origin).await
                 }

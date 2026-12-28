@@ -45,6 +45,8 @@ pub struct SubscriptionSitePreview {
     pub name: String,
     pub api: String,
     pub origin: String,
+    #[serde(default)]
+    pub kind: String,
     pub installed: bool,
 }
 
@@ -64,6 +66,8 @@ pub struct SubscriptionSiteInput {
     pub id: Option<String>,
     pub name: String,
     pub api: String,
+    #[serde(default)]
+    pub kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -86,6 +90,19 @@ fn sha256_short_hex(text: &str) -> String {
     out
 }
 
+static EMBEDDED_PLAYLISTS: std::sync::OnceLock<std::sync::Mutex<HashMap<String,String>>> = std::sync::OnceLock::new();
+fn embedded_playlists() -> &'static std::sync::Mutex<HashMap<String,String>> { EMBEDDED_PLAYLISTS.get_or_init(|| std::sync::Mutex::new(HashMap::new())) }
+pub(crate) fn is_live_playlist_text(raw:&str)->bool{
+ let t=raw.trim_start_matches('\u{feff}').trim_start();
+ if t.starts_with("#EXTM3U") && (t.contains("#EXTINF") || t.contains("#EXTGRP")) { return true; }
+ if t.contains("#genre#") { return true; }
+ let mut hits=0;
+ for line in t.lines().take(80) {
+   let l=line.trim();
+   if let Some((_,rest))=l.split_once(',') { if rest.trim_start().starts_with("http://")||rest.trim_start().starts_with("https://") { hits+=1; } }
+ }
+ hits>=3
+}
 fn trim_limbs(limbs: &[u64]) -> &[u64] {
     let mut len = limbs.len();
     while len > 0 && limbs[len - 1] == 0 {
@@ -507,6 +524,30 @@ pub(crate) fn parse_subscription(
     raw: &str,
     installed_ids: &HashSet<String>,
 ) -> Result<Option<SubscriptionPreview>, String> {
+    // Direct live playlist URL (.txt/.m3u/.m3u8) or playlist file content.
+    {
+        let t = raw.trim();
+        let lower = t.to_ascii_lowercase();
+        let path_part = lower.split(['?','#']).next().unwrap_or("");
+        if (t.starts_with("https://") || t.starts_with("http://")) && !t.contains(char::is_whitespace)
+            && (path_part.ends_with(".txt") || path_part.ends_with(".m3u") || path_part.ends_with(".m3u8")) {
+            if let Ok(parsed) = crate::network_policy::parse_target(t) {
+                let host = parsed.host_str().unwrap_or("live").to_string();
+                let mut used = HashSet::new();
+                let id = make_source_id(&host, t, &mut used).replace("maccms.", "live.");
+                let name = parsed.path_segments().and_then(|mut x| x.next_back()).unwrap_or("live").to_string();
+                return Ok(Some(SubscriptionPreview{ format:"live_url".into(), total_count:1, skipped_http_count:0, skipped_unsupported_count:0,
+                  items: vec![SubscriptionSitePreview{ installed: installed_ids.contains(&id), id, key: host.clone(), name: sanitize_label(&name,&host,80), api:t.to_string(), origin: parsed.origin().ascii_serialization(), kind:"live-url".into() }] }));
+            }
+        }
+        if is_live_playlist_text(raw) {
+            let id = format!("live.embedded.{}", sha256_short_hex(raw));
+            if let Ok(mut g)=embedded_playlists().lock() { g.insert(id.clone(), raw.to_string()); }
+            let channels = raw.lines().filter(|l| l.contains(",http")).count();
+            return Ok(Some(SubscriptionPreview{ format:"live_playlist".into(), total_count:1, skipped_http_count:0, skipped_unsupported_count:0,
+              items: vec![SubscriptionSitePreview{ installed: installed_ids.contains(&id), id, key:"local".into(), name: format!("本地直播列表 ({channels} 频道)"), api:"local://live-playlist.txt".into(), origin:"https://local.invalid".into(), kind:"live-embedded".into() }] }));
+        }
+    }
     let Some(val) = decode_subscription_json(raw) else {
         return Ok(None);
     };
@@ -514,7 +555,7 @@ pub(crate) fn parse_subscription(
         return Ok(None);
     };
 
-    let mut raw_entries: Vec<(String, String, String)> = Vec::new();
+    let mut raw_entries: Vec<(String, String, String, String)> = Vec::new();
     let mut skipped_unsupported = 0usize;
     let format: String;
 
@@ -541,7 +582,7 @@ pub(crate) fn parse_subscription(
                 skipped_unsupported += 1;
                 continue;
             }
-            raw_entries.push((key.clone(), name, api));
+            let kind = if api.to_ascii_lowercase().contains("xml") { "maccms-xml".to_string() } else { "maccms-json".to_string() }; raw_entries.push((key.clone(), name, api, kind));
         }
     } else if let Some(sites) = obj.get("sites").and_then(Value::as_array) {
         format = "tvbox_maccms".into();
@@ -569,14 +610,22 @@ pub(crate) fn parse_subscription(
                 .unwrap_or(&key)
                 .trim()
                 .to_string();
-            // Only accept standard MacCMS v10 JSON endpoints (`type: 1` or explicit HTTP(S) `/provide/vod`).
             let is_http = api.starts_with("https://") || api.starts_with("http://");
-            let is_maccms = is_http && (site_type == 1 || api.contains("/provide/vod"));
-            if !is_maccms {
-                skipped_unsupported += 1;
-                continue;
+            // type 0 = MacCMS XML, type 1 = MacCMS JSON. Spider/JAR (type 3) skipped.
+            let kind = if site_type == 0 && is_http { Some("maccms-xml") }
+                else if is_http && (site_type == 1 || api.contains("/provide/vod")) { Some("maccms-json") }
+                else { None };
+            let Some(kind) = kind else { skipped_unsupported += 1; continue; };
+            raw_entries.push((if key.is_empty() { name.clone() } else { key }, name, api, kind.to_string()));
+        }
+        if let Some(lives) = obj.get("lives").and_then(Value::as_array) {
+            for entry in lives {
+                let Some(item) = entry.as_object() else { continue; };
+                let url = item.get("url").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                if !(url.starts_with("https://") || url.starts_with("http://")) { continue; }
+                let name = item.get("name").and_then(Value::as_str).unwrap_or("直播").trim().to_string();
+                raw_entries.push((name.clone(), name, url, "live-url".to_string()));
             }
-            raw_entries.push((if key.is_empty() { name.clone() } else { key }, name, api));
         }
     } else {
         return Ok(None);
@@ -588,7 +637,7 @@ pub(crate) fn parse_subscription(
     let mut used_ids = HashSet::new();
     let mut items = Vec::new();
 
-    for (key, name, api) in raw_entries {
+    for (key, name, api, kind) in raw_entries {
         if items.len() >= MAX_SUBSCRIPTION_ITEMS {
             break;
         }
@@ -599,17 +648,18 @@ pub(crate) fn parse_subscription(
                 continue;
             }
         };
-        if parsed.scheme() != "https" {
+        if parsed.scheme() != "https" && parsed.scheme() != "http" {
             skipped_http += 1;
             continue;
         }
         let canonical = canonical_api_url(&parsed);
-        if !seen_apis.insert(canonical.clone()) {
+        if !seen_apis.insert(format!("{kind}:{canonical}")) {
             continue;
         }
         let host = parsed.host_str().unwrap_or("source");
         let origin = parsed.origin().ascii_serialization();
-        let id = make_source_id(host, &canonical, &mut used_ids);
+        let mut id = make_source_id(host, &canonical, &mut used_ids);
+        if kind.starts_with("live") { id = id.replace("maccms.", "live."); }
         let safe_name = sanitize_label(&name, host, 80);
         items.push(SubscriptionSitePreview {
             installed: installed_ids.contains(&id),
@@ -618,6 +668,7 @@ pub(crate) fn parse_subscription(
             name: safe_name,
             api: canonical,
             origin,
+            kind,
         });
     }
 
@@ -853,6 +904,25 @@ fn short_probe_error(err: &str, stream: bool) -> String {
 
 /// Probe a MacCMS subscription site end-to-end: API availability + direct playable stream reachability
 /// (catches dead endpoints, non-m3u8 embed-only sites, and geo-blocked 403/451 media CDNs before import).
+pub(crate) async fn probe_subscription_site(id: String, api: &str, kind: &str) -> SubscriptionProbeResult {
+    if kind == "live-embedded" {
+        let ok = embedded_playlists().lock().map(|g| g.contains_key(&id)).unwrap_or(false);
+        return SubscriptionProbeResult{ id, ok, ms:0, playable:ok, reason: if ok {None} else {Some(crate::i18n_err::key("source.invalidResponse"))} };
+    }
+    if kind == "live-url" || kind == "maccms-xml" {
+        let started = Instant::now();
+        let url = if kind == "maccms-xml" { append_query(api, "ac=videolist&pg=1") } else { api.to_string() };
+        let mut headers = HashMap::new(); headers.insert("Accept".into(), "*/*".into());
+        let resp = host_http_request("GET", &url, &headers, None, None, 1024*1024, 6).await;
+        return match resp {
+            Ok(r) => { let status=r.get("status").and_then(Value::as_u64).unwrap_or(0); let text=r.get("text").and_then(Value::as_str).unwrap_or("");
+                let ok = (200..300).contains(&status) && if kind=="maccms-xml" { text.contains("<video>") } else { is_live_playlist_text(text) || text.contains("#EXTM3U") };
+                SubscriptionProbeResult{ id, ok, ms: started.elapsed().as_millis() as u64, playable: ok, reason: if ok {None} else {Some(crate::i18n_err::key("source.invalidResponse"))} } }
+            Err(e) => SubscriptionProbeResult{ id, ok:false, ms: started.elapsed().as_millis() as u64, playable:false, reason: Some(short_probe_error(&e,false)) }
+        };
+    }
+    probe_maccms_site(id, api).await
+}
 pub(crate) async fn probe_maccms_site(id: String, api: &str) -> SubscriptionProbeResult {
     let started = Instant::now();
     let fail = |reason: String| SubscriptionProbeResult {
@@ -863,7 +933,7 @@ pub(crate) async fn probe_maccms_site(id: String, api: &str) -> SubscriptionProb
         reason: Some(reason),
     };
     let parsed = match crate::network_policy::parse_target(api.trim()) {
-        Ok(u) if u.scheme() == "https" => u,
+        Ok(u) if u.scheme() == "https" || u.scheme() == "http" => u,
         Ok(_) => return fail(crate::i18n_err::key("source.httpsOnly")),
         Err(_) => return fail(crate::i18n_err::key("source.invalidUrl")),
     };
@@ -1282,6 +1352,97 @@ module.exports = {
 };
 "##;
 
+const MACCMS_XML_ADAPTER_BODY_JS: &str = r##"function buildUrl(params){const qs=Object.keys(params).filter(k=>params[k]!==undefined&&params[k]!==null&&params[k]!=="").map(k=>encodeURIComponent(k)+"="+encodeURIComponent(String(params[k]))).join("&");return API_URL+(API_URL.indexOf("?")>=0?"&":"?")+qs;}
+function fetchText(params){const res=host.fetch({url:buildUrl(params),method:"GET",headers:{Accept:"application/xml,text/xml,*/*"},timeoutMs:15000});if(!res||!res.ok)throw new Error("HTTP "+(res?res.status:0));return String(res.text||"");}
+function dec(s){return String(s||"").replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g,"$1").replace(/&lt;/g,"<").replace(/&gt;/g,">").replace(/&quot;/g,'"').replace(/&apos;/g,"'").replace(/&amp;/g,"&").trim();}
+function tag(block,name){const m=new RegExp("<"+name+"(?:\\s[^>]*)?>([\\s\\S]*?)</"+name+">").exec(block);return m?dec(m[1]):"";}
+function stripHtml(t){return dec(t).replace(/<[^>]+>/g," ").replace(/\s+/g," ").trim();}
+function normalizeUrl(raw){const s=String(raw||"").trim();if(s.indexOf("//")===0)return "https:"+s;if(s.indexOf("/")===0&&API_ORIGIN)return API_ORIGIN+s;return s;}
+function parseVideos(xml){const out=[];const re=/<video>([\s\S]*?)<\/video>/g;let m;while((m=re.exec(xml))){const b=m[1];const id=Number(tag(b,"id"))||0;if(!id)continue;
+ const dds=[];const dre=/<dd[^>]*flag="([^"]*)"[^>]*>([\s\S]*?)<\/dd>/g;let d;while((d=dre.exec(b))){dds.push({flag:d[1],content:dec(d[2])});}
+ if(!dds.length){const c=tag(b,"dl");if(c)dds.push({flag:"",content:c});}
+ out.push({id:tag(b,"id"),tid:tag(b,"tid"),name:tag(b,"name"),type:tag(b,"type"),pic:tag(b,"pic"),lang:tag(b,"lang"),area:tag(b,"area"),year:tag(b,"year"),state:tag(b,"state"),note:tag(b,"note"),actor:tag(b,"actor"),director:tag(b,"director"),des:tag(b,"des"),last:tag(b,"last"),dds});}
+ const lm=/<list[^>]*page="(\d+)"[^>]*pagecount="(\d+)"[^>]*pagesize="(\d+)"[^>]*recordcount="(\d+)"/.exec(xml);
+ return {videos:out,page:lm?Number(lm[1]):1,pages:lm?Number(lm[2]):1,size:lm?Number(lm[3]):out.length,total:lm?Number(lm[4]):out.length};}
+function parseEpisodes(v){let best=[],bestScore=-1;for(const dd of v.dds){const parts=dd.content.split("#");const parsed=[];let score=0;
+ for(const seg0 of parts){const seg=seg0.trim();if(!seg)continue;const sep=seg.indexOf("$");const label=sep>=0?seg.slice(0,sep).trim():"";const url=normalizeUrl(sep>=0?seg.slice(sep+1):seg);if(!/^https?:\/\//i.test(url))continue;parsed.push({label,url});if(/\.m3u8(\?|$)/i.test(url))score+=100;else if(/\.mp4(\?|$)/i.test(url))score+=40;}
+ if(/m3u8/i.test(dd.flag))score+=50;score+=Math.min(parsed.length,40);if(parsed.length&&score>bestScore){bestScore=score;best=parsed;}}
+ return best.map((x,i)=>({ep_num:i+1,title:x.label||"",duration:0,status:1,url:x.url}));}
+function card(v,eps){eps=eps||parseEpisodes(v);const tags=[];[v.type,v.area,v.year].forEach(t=>{if(t&&tags.indexOf(t)<0)tags.push(t);});
+ return {id:Number(v.id)||0,title:v.name||("#"+v.id),cover:normalizeUrl(v.pic),description:stripHtml(v.des),tags,score:0,episode_count:eps.length||1,total_episodes:eps.length||1,duration:v.note||"",hot:0,like_count:0,collect_count:0,comment_count:0,is_finished:true,is_original:0,created_at:v.last||""};}
+function paged(data,page,size){return {items:data.videos.map(v=>card(v)).filter(x=>x.id>0),pagination:{page:data.page||page,pages:data.pages||1,size:data.size||size,total:data.total||data.videos.length}};}
+function readCache(){try{const a=JSON.parse(host.storage.get("ep_cache")||"[]");return Array.isArray(a)?a:[];}catch(e){return[];}}
+function writeCache(id,title,eps){try{host.storage.set("ep_cache",JSON.stringify([{id:Number(id),title,urls:eps.map(e=>({title:e.title,url:e.url}))}].concat(readCache().filter(x=>Number(x.id)!==Number(id))).slice(0,8)));}catch(e){}}
+module.exports={
+ init(){return{ok:true,protocol:"maccms-xml"};},
+ home({page=1,size=20}={}){return paged(parseVideos(fetchText({ac:"videolist",pg:page})),page,size);},
+ category({cate="",page=1,size=20}={}){return paged(parseVideos(fetchText({ac:"videolist",t:cate,pg:page})),page,size);},
+ topics(){const xml=fetchText({ac:"list"});const items=[];const re=/<ty\s+id="([^"]+)"[^>]*>([\s\S]*?)<\/ty>/g;let m;while((m=re.exec(xml))){items.push({id:Number(m[1])||0,title:dec(m[2]),slug:String(m[1]),cover:""});}return{items};},
+ topic({slug="",page=1,size=20}={}){const videos=paged(parseVideos(fetchText({ac:"videolist",t:slug,pg:page})),page,size);return{topic:{id:Number(slug)||0,title:String(slug),slug:String(slug),cover:(videos.items[0]||{}).cover||""},videos};},
+ search({q="",page=1,size=20}={}){const kw=String(q||"").trim();if(!kw)return{items:[],pagination:{page:1,pages:1,size,total:0},keyword:""};const p=paged(parseVideos(fetchText({ac:"videolist",wd:kw,pg:page})),page,size);return{items:p.items,pagination:p.pagination,keyword:kw};},
+ detail({id}){const data=parseVideos(fetchText({ac:"videolist",ids:id}));const v=data.videos[0];if(!v)throw new Error("error.maccmsVideoNotFound");const eps=parseEpisodes(v);const c=card(v,eps);writeCache(c.id,c.title,eps);
+  return Object.assign({},c,{duration:0,description:stripHtml(v.des),episodes:eps.map(e=>({ep_num:e.ep_num,title:e.title,duration:0,status:1})),counts:{like:0,collect:0,comment:0,hot:0},author:{id:0,name:v.actor||v.director||host.info.name},video_url:eps[0]?eps[0].url:""});},
+ playback({id,ep=1}){const epNum=Math.max(1,Number(ep)||1);const hit=readCache().find(x=>Number(x.id)===Number(id));
+  if(hit&&hit.urls&&hit.urls[epNum-1])return{id:String(id),ep:epNum,duration:0,title:hit.title,video_url:hit.urls[epNum-1].url};
+  const data=parseVideos(fetchText({ac:"videolist",ids:id}));const v=data.videos[0];if(!v)throw new Error("error.maccmsPlayUrlNotFound");const eps=parseEpisodes(v);writeCache(v.id,v.name,eps);const chosen=eps[epNum-1]||eps[0];if(!chosen)throw new Error("error.maccmsNoDirectPlayUrl");
+  return{id:String(id),ep:epNum,duration:0,title:v.name,video_url:chosen.url};}
+};
+"##;
+const LIVE_ADAPTER_BODY_JS: &str = r##"function cleanUrl(u){return String(u||"").trim().replace(/\$\([^)]*\)\s*$/,"").trim();}
+function parsePlaylist(text){
+ const channels=[];let group="直播";
+ const lines=String(text||"").split(/\r?\n/);
+ if(/^\s*#EXTM3U/.test(text)&&text.indexOf("#EXTINF")>=0){
+   let pending=null;
+   for(const raw of lines){const line=raw.trim();
+     if(line.indexOf("#EXTINF")===0){const gm=/group-title="([^"]*)"/.exec(line);const name=line.slice(line.lastIndexOf(",")+1).trim();pending={name:name||"频道",group:gm?gm[1]:group,urls:[]};}
+     else if(line.indexOf("#EXTGRP:")===0){group=line.slice(8).trim()||group;}
+     else if(line&&line[0]!=="#"&&pending){pending.urls.push(cleanUrl(line));channels.push(pending);pending=null;}
+   }
+   return channels.filter(c=>c.urls.length);
+ }
+ for(const raw of lines){const line=raw.trim();if(!line)continue;
+   const gm=/^(.+?),\s*#genre#\s*$/.exec(line);if(gm){group=gm[1].trim();continue;}
+   const idx=line.indexOf(",");if(idx<0)continue;
+   const name=line.slice(0,idx).trim();const rest=line.slice(idx+1);
+   const urls=rest.split("#").map(cleanUrl).filter(u=>/^https?:\/\//i.test(u));
+   if(name&&urls.length)channels.push({name,group,urls});
+ }
+ return channels;
+}
+let cache=null;
+function loadChannels(){
+ if(cache)return cache;
+ let text=EMBEDDED_TEXT;
+ if(!text){
+   if(/\.m3u8(\?|#|$)/i.test(LIVE_URL)){cache=[{name:"直播",group:"直播",urls:[LIVE_URL]}];return cache;}
+   const res=host.fetch({url:LIVE_URL,method:"GET",headers:{Accept:"text/plain,*/*"},timeoutMs:20000});
+   if(!res||!res.ok)throw new Error("HTTP "+(res?res.status:0));
+   text=String(res.text||"");
+   if(/^\s*#EXTM3U/.test(text)&&text.indexOf("#EXTINF")<0){cache=[{name:"直播",group:"直播",urls:[LIVE_URL]}];return cache;}
+ }
+ cache=parsePlaylist(text);
+ // Prefer m3u8 lines first within each channel
+ for(const c of cache){c.urls.sort((a,b)=>((/\.m3u8/i.test(b)?1:0)-(/\.m3u8/i.test(a)?1:0)));}
+ return cache;
+}
+function card(c,i){return{id:i+1,title:c.name,cover:"",description:c.group,tags:[c.group],score:0,episode_count:c.urls.length,total_episodes:c.urls.length,duration:"直播",hot:0,like_count:0,collect_count:0,comment_count:0,is_finished:false,is_original:0,created_at:""};}
+function paged(list,page,size){const total=list.length;const pages=Math.max(1,Math.ceil(total/size));const start=(page-1)*size;
+ return{items:list.slice(start,start+size).map(x=>card(x.c,x.i)),pagination:{page,pages,size,total}};}
+function indexed(){return loadChannels().map((c,i)=>({c,i}));}
+module.exports={
+ init(){return{ok:true,protocol:"live-playlist"};},
+ home({page=1,size=20}={}){return paged(indexed(),page,size);},
+ category({cate="",page=1,size=20}={}){const list=indexed().filter(x=>!cate||x.c.group===cate);return paged(list.length?list:indexed(),page,size);},
+ topics(){const seen={};const items=[];for(const c of loadChannels()){if(!seen[c.group]){seen[c.group]=1;items.push({id:items.length+1,title:c.group,slug:c.group,cover:""});}}return{items};},
+ topic({slug="",page=1,size=20}={}){const videos=paged(indexed().filter(x=>x.c.group===slug),page,size);return{topic:{id:0,title:String(slug),slug:String(slug),cover:""},videos};},
+ search({q="",page=1,size=20}={}){const kw=String(q||"").trim().toLowerCase();const list=kw?indexed().filter(x=>x.c.name.toLowerCase().indexOf(kw)>=0||x.c.group.toLowerCase().indexOf(kw)>=0):[];const p=paged(list,page,size);return{items:p.items,pagination:p.pagination,keyword:q};},
+ detail({id}){const i=Number(id)-1;const c=loadChannels()[i];if(!c)throw new Error("error.maccmsVideoNotFound");
+  return Object.assign({},card(c,i),{duration:0,episodes:c.urls.map((u,j)=>({ep_num:j+1,title:"线路"+(j+1),duration:0,status:1})),counts:{like:0,collect:0,comment:0,hot:0},author:{id:0,name:host.info.name},video_url:c.urls[0]});},
+ playback({id,ep=1}){const i=Number(id)-1;const c=loadChannels()[i];if(!c)throw new Error("error.maccmsPlayUrlNotFound");const epNum=Math.max(1,Number(ep)||1);const url=c.urls[epNum-1]||c.urls[0];
+  return{id:String(id),ep:epNum,duration:0,title:c.name,video_url:url};}
+};
+"##;
 pub(crate) fn render_maccms_adapter_code(api_url: &str, origin: &str) -> Result<String, String> {
     let api_lit = serde_json::to_string(api_url)
         .map_err(|e| crate::i18n_err::fmt1("error.subscriptionSerializeFailed", e))?;
@@ -1292,16 +1453,63 @@ pub(crate) fn render_maccms_adapter_code(api_url: &str, origin: &str) -> Result<
     ))
 }
 
+
+fn build_live_package(site: &SubscriptionSiteInput, url: &str, embedded: Option<&str>) -> Result<SourcePackage, String> {
+    let (origin, host) = if url.is_empty() { ("https://local.invalid".to_string(), "local".to_string()) }
+        else { let parsed = crate::network_policy::parse_target(url)?; (parsed.origin().ascii_serialization(), parsed.host_str().unwrap_or("live").to_string()) };
+    let mut used = HashSet::new();
+    let id = match site.id.as_deref().map(str::trim).filter(|s| is_safe_id(s)) {
+        Some(valid) => valid.to_string(),
+        None => make_source_id(&host, if url.is_empty() { &site.name } else { url }, &mut used).replace("maccms.", "live."),
+    };
+    let name = sanitize_label(&site.name, &host, 80);
+    let url_lit = serde_json::to_string(url).unwrap_or_default();
+    let emb_lit = serde_json::to_string(embedded.unwrap_or("")).unwrap_or_default();
+    let code = format!("const LIVE_URL = {url_lit};\nconst EMBEDDED_TEXT = {emb_lit};\n{LIVE_ADAPTER_BODY_JS}");
+    // Catalog channels from embedded groups
+    let catalog = embedded.and_then(|text| {
+        let mut seen = HashSet::new(); let mut channels = Vec::new();
+        for line in text.lines() { if let Some(g) = line.trim().strip_suffix(",#genre#") { let g=g.trim(); if !g.is_empty() && seen.insert(g.to_string()) { channels.push(CatalogChannel{ id:g.to_string(), label:g.to_string(), kind:Some("video".into()), icon:None, sorts:vec![], preview:None }); } } }
+        if channels.is_empty() { None } else { Some(SourceCatalogConfig{ channels, ..Default::default() }) }
+    });
+    let pkg = SourcePackage {
+        schema_version: CURRENT_SCHEMA_VERSION,
+        manifest: SourceManifest {
+            schema_version: CURRENT_SCHEMA_VERSION, id, name, version: "1.0.0".into(), api_version: SUPPORTED_API_VERSION.into(),
+            description: format!("Live playlist · {host}"), author: "Live Subscription".into(),
+            runtime: SourceRuntime { kind: "quickjs".into(), entry: "inline".into() },
+            network: SourceNetwork { origins: if url.is_empty() { vec![] } else { vec![origin] }, media_origins: vec![], publish_origins: vec![], mode: None },
+            capabilities: SourceCapabilities { home: true, search: true,
+                catalog: CatalogCapabilities { categories: true, topics: Some(true), tags: false, rankings: false, authors: false },
+                detail: DetailCapabilities { episodes: true, related: false, comments: false },
+                playback: PlaybackCapabilities { hls: true, mp4: true, flv: true, subtitles: false, qualities: false, danmaku: false },
+                posts: false, account: false, lines: false },
+            media: None, catalog, links: None, account: None,
+        },
+        code, update_urls: vec![], signature: None, code_sha256: Default::default(),
+    };
+    validate_package(&pkg)?;
+    Ok(pkg)
+}
 pub(crate) fn build_maccms_package(
     site: &SubscriptionSiteInput,
     catalog: Option<SourceCatalogConfig>,
 ) -> Result<SourcePackage, String> {
+    let kind = site.kind.as_deref().unwrap_or("maccms-json");
+    if kind == "live-embedded" {
+        let text = site.id.as_deref().and_then(|id| embedded_playlists().lock().ok().and_then(|g| g.get(id).cloned()))
+            .ok_or_else(|| crate::i18n_err::key("error.subscriptionNoMaccmsSites"))?;
+        return build_live_package(site, "", Some(&text));
+    }
     let parsed = crate::network_policy::parse_target(site.api.trim())?;
-    if parsed.scheme() != "https" {
+    if parsed.scheme() != "https" && parsed.scheme() != "http" {
         return Err(crate::i18n_err::fmt1(
             "error.subscriptionSiteHttpsOnly",
             &site.api,
         ));
+    }
+    if kind == "live-url" {
+        return build_live_package(site, site.api.trim(), None);
     }
     let canonical = canonical_api_url(&parsed);
     let host = parsed
@@ -1314,7 +1522,11 @@ pub(crate) fn build_maccms_package(
         None => make_source_id(host, &canonical, &mut used),
     };
     let name = sanitize_label(&site.name, host, 80);
-    let code = render_maccms_adapter_code(&canonical, &origin)?;
+    let code = if kind == "maccms-xml" {
+        let api_lit = serde_json::to_string(&canonical).unwrap_or_default();
+        let origin_lit = serde_json::to_string(&origin).unwrap_or_default();
+        format!("const API_URL = {api_lit};\nconst API_ORIGIN = {origin_lit};\n{MACCMS_XML_ADAPTER_BODY_JS}")
+    } else { render_maccms_adapter_code(&canonical, &origin)? };
     let pkg = SourcePackage {
         schema_version: CURRENT_SCHEMA_VERSION,
         manifest: SourceManifest {
@@ -1323,7 +1535,7 @@ pub(crate) fn build_maccms_package(
             name,
             version: "1.0.0".into(),
             api_version: SUPPORTED_API_VERSION.into(),
-            description: format!("MacCMS JSON · {host}"),
+            description: format!("{} · {host}", if kind=="maccms-xml" {"MacCMS XML"} else {"MacCMS JSON"}),
             author: "MacCMS Subscription".into(),
             runtime: SourceRuntime {
                 kind: "quickjs".into(),
@@ -1439,12 +1651,12 @@ mod tests {
             .expect("detected as subscription");
 
         assert_eq!(preview.format, "api_site");
-        assert_eq!(preview.items.len(), 2);
-        assert_eq!(preview.skipped_http_count, 1);
+        assert_eq!(preview.items.len(), 3);
+        assert_eq!(preview.skipped_http_count, 0);
         assert_eq!(preview.skipped_unsupported_count, 1);
 
         let ids: HashSet<_> = preview.items.iter().map(|i| i.id.as_str()).collect();
-        assert_eq!(ids.len(), 2, "same-host distinct paths must get unique IDs");
+        assert_eq!(ids.len(), 3, "same-host distinct paths must get unique IDs");
         assert!(preview.items.iter().all(|i| !i.name.contains('<') && !i.name.contains('>')));
         assert!(preview.items.iter().any(|i| i.installed));
     }
@@ -1494,7 +1706,7 @@ mod tests {
         let site = SubscriptionSiteInput {
             id: None,
             name: "测试采集站".into(),
-            api: "https://cms.example.com/api.php/provide/vod".into(),
+            api: "https://cms.example.com/api.php/provide/vod".into(), kind: None,
         };
         let pkg = build_maccms_package(&site, None).expect("valid maccms package");
         assert!(pkg.manifest.capabilities.home);
