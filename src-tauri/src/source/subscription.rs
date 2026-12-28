@@ -2129,7 +2129,7 @@ mod tests {
                 "频道{i},http://cdn{i}.example.com/live/{i}/index.m3u8#http://cdn{i}.example.com/live/{i}/index.m3u8#rtp://239.0.0.1:8008#https://backup.example.com/{i}.m3u8\n"
             ));
         }
-        raw.push_str("频道0,http://cdn0.example.com/live/0/index.m3u8#https://backup.example.com/0.m3u8\n");
+        raw.push_str("分组0,#genre#\n频道0,http://cdn0.example.com/live/0/index.m3u8#https://backup.example.com/0.m3u8\n");
         assert!(raw.len() > 2 * 1024 * 1024, "raw {} must exceed old 2MB cap", raw.len());
 
         let normalized = normalize_live_playlist(&raw);
