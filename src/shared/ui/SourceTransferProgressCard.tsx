@@ -47,6 +47,9 @@ export function formatSourceTransferLabel(
   if (phase === "fetching") {
     return tr("source.transferFetching");
   }
+  if (phase === "probingLive") {
+    return tr("source.probingLive", current, total);
+  }
   if (phase === "parsing") {
     return total > 1 ? tr("source.transferParsingCount", current, total) : tr("source.transferParsing");
   }

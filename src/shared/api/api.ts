@@ -505,6 +505,9 @@ export const api = {
     call<SubscriptionImportOutcome>("source_import_subscription", { items, activateFirst }),
   sourceProbeSubscription: (items: SubscriptionSiteInput[]) =>
     call<SubscriptionProbeResult[]>("source_probe_subscription", { items }),
+  sourceProbeLiveCleanup: (id: string) =>
+    call<LiveProbeStats>("source_probe_live_cleanup", { id }),
+  sourceCancelLiveProbe: () => call<void>("source_cancel_live_probe", {}),
   sourceActivate: (id: string | null) => {
     bumpSourceChangeEpoch();
     return call<SourceStateSnapshot>("source_activate", { id });
@@ -1200,6 +1203,18 @@ export type SubscriptionSiteInput = {
   name: string;
   api: string;
   kind?: string;
+  probeLive?: boolean;
+};
+
+export type LiveProbeStats = {
+  name: string;
+  totalChannels: number;
+  keptChannels: number;
+  removedChannels: number;
+  totalUrls: number;
+  keptUrls: number;
+  testedUrls: number;
+  cancelled: boolean;
 };
 
 export type SubscriptionProbeResult = {
@@ -1220,6 +1235,7 @@ export type SubscriptionImportOutcome = {
   imported: InstalledSourceSummary[];
   failed: SubscriptionImportFailure[];
   activeSourceId: string | null;
+  liveProbe?: LiveProbeStats[];
 };
 
 export type LanPushSession = {

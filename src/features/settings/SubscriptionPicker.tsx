@@ -70,6 +70,10 @@ export default function SubscriptionPicker({
   const [probeTotal, setProbeTotal] = useState(0);
   const [probeDone, setProbeDone] = useState(0);
   const [onlyAvailable, setOnlyAvailable] = useState(false);
+  const [probeLive, setProbeLive] = useState(true);
+  const hasLiveItems = preview.items.some(
+    (item) => item.kind === "live-embedded" || item.kind === "live-url",
+  );
   const probeRunRef = useRef(0);
 
   useEffect(() => () => {
@@ -203,7 +207,13 @@ export default function SubscriptionPicker({
     stopProbe();
     const chosen = preview.items
       .filter((item) => selected.has(item.id))
-      .map(({ id, name, api: url, kind }) => ({ id, name, api: url, kind }));
+      .map(({ id, name, api: url, kind }) => ({
+        id,
+        name,
+        api: url,
+        kind,
+        probeLive: probeLive && (kind === "live-embedded" || kind === "live-url"),
+      }));
     if (chosen.length) void onConfirm(chosen);
   };
 
@@ -354,10 +364,30 @@ export default function SubscriptionPicker({
         })}
       </div>
 
+      {hasLiveItems && (
+        <label className="flex min-h-11 items-center gap-2.5 px-2.5 py-2 rounded-(--r-sm) bg-s3/70 cursor-pointer select-none">
+          <SourceCheckbox
+            checked={probeLive}
+            disabled={busy}
+            onChange={() => setProbeLive((v) => !v)}
+          />
+          <span className="text-[12.5px] text-on">{tr("source.probeLiveOnImport")}</span>
+        </label>
+      )}
+
       <div className="flex flex-wrap items-center gap-2 pt-0.5">
         <Button variant="secondary" disabled={busy} onClick={handleCancel} className={SUBSCRIPTION_ACTION}>
           {tr("common.back")}
         </Button>
+        {busy && hasLiveItems && probeLive && (
+          <Button
+            variant="secondary"
+            onClick={() => { void api.sourceCancelLiveProbe().catch(() => {}); }}
+            className={SUBSCRIPTION_ACTION}
+          >
+            <span className="text-amber">{tr("source.stopLiveProbe")}</span>
+          </Button>
+        )}
         <Button
           variant="primary"
           disabled={busy || selected.size === 0}

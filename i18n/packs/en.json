@@ -2621,6 +2621,15 @@
     "update.versionInfoCopied": "Version info copied",
     "update.view": "View",
     "update.viewNow": "View Now",
-    "update.willVerifyAutomaticallyAfterDownload": "Will verify automatically after download"
+    "update.willVerifyAutomaticallyAfterDownload": "Will verify automatically after download",
+    "error.liveProbeAlreadyRunning": "A live-channel probe is already running",
+    "error.liveProbeNotLiveSource": "This source is not a live playlist",
+    "error.liveProbeNoReachable": "Probe finished: no reachable channels; nothing imported/changed",
+    "source.probeLiveOnImport": "Probe live channels on import (keep reachable only; slow for large lists)",
+    "source.probeLiveCleanup": "Probe & clean channels",
+    "source.probingLive": "Probing channel lines ({0}/{1})",
+    "source.stopLiveProbe": "Stop probing (keep untested)",
+    "source.liveProbeDone": "Probe done: kept {0}/{1} channels, dropped {2}",
+    "source.liveProbeCancelled": "Probe stopped: kept {0}/{1} channels (incl. untested), dropped {2}"
   }
 }

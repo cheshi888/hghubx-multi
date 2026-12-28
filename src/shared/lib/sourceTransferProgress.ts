@@ -10,6 +10,7 @@ export type SourceTransferPhase =
   | "fetching"
   | "parsing"
   | "fetchingParts"
+  | "probingLive"
   | "installing";
 
 export interface SourceTransferProgress {

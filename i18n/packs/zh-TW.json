@@ -2621,6 +2621,15 @@
     "update.versionInfoCopied": "版本資訊已複製",
     "update.view": "檢視",
     "update.viewNow": "立即檢視",
-    "update.willVerifyAutomaticallyAfterDownload": "下載完成後將自動驗證"
+    "update.willVerifyAutomaticallyAfterDownload": "下載完成後將自動驗證",
+    "error.liveProbeAlreadyRunning": "已有測活任務正在執行",
+    "error.liveProbeNotLiveSource": "該視頻源不是直播列表，無法測活清理",
+    "error.liveProbeNoReachable": "測活完成：沒有連通的頻道，未匯入/未修改",
+    "source.probeLiveOnImport": "匯入時測活清理直播頻道（只保留連通的，頻道多時較慢）",
+    "source.probeLiveCleanup": "測活清理頻道",
+    "source.probingLive": "正在測活頻道線路（{0}/{1}）",
+    "source.stopLiveProbe": "停止測活（保留未測）",
+    "source.liveProbeDone": "測活完成：保留 {0}/{1} 個頻道，拋棄 {2} 個",
+    "source.liveProbeCancelled": "測活已停止：保留 {0}/{1} 個頻道（含未測），拋棄 {2} 個"
   }
 }

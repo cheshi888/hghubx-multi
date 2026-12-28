@@ -71,6 +71,10 @@ pub struct SubscriptionSiteInput {
     pub api: String,
     #[serde(default)]
     pub kind: Option<String>,
+    /// Live playlists only: probe every channel URL before import and keep
+    /// only reachable lines (channels with no reachable line are dropped).
+    #[serde(default)]
+    pub probe_live: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1894,6 +1898,326 @@ pub(crate) fn build_maccms_package(
     Ok(pkg)
 }
 
+
+// ---- Live channel connectivity probe (测活清理) ----
+//
+// A txt/m3u playlist can carry tens of thousands of channels, most of them
+// dead. Probing keeps only lines that actually answer with a playable
+// payload; channels whose every line fails are dropped entirely.
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveProbeStats {
+    pub name: String,
+    pub total_channels: usize,
+    pub kept_channels: usize,
+    pub removed_channels: usize,
+    pub total_urls: usize,
+    pub kept_urls: usize,
+    pub tested_urls: usize,
+    pub cancelled: bool,
+}
+
+const LIVE_PROBE_CONCURRENCY: usize = 48;
+const LIVE_PROBE_PER_HOST: usize = 6;
+const LIVE_PROBE_TIMEOUT_SECS: u64 = 5;
+
+fn parse_normalized_channels(normalized: &str) -> Vec<(String, String, Vec<String>)> {
+    let mut out = Vec::new();
+    let mut group = "直播".to_string();
+    for line in normalized.lines() {
+        if let Some(g) = line.strip_suffix(",#genre#") {
+            if !g.trim().is_empty() {
+                group = g.trim().to_string();
+            }
+        } else if let Some((name, rest)) = line.split_once(',') {
+            let urls: Vec<String> = rest
+                .split('#')
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .map(str::to_string)
+                .collect();
+            if !name.trim().is_empty() && !urls.is_empty() {
+                out.push((group.clone(), name.trim().to_string(), urls));
+            }
+        }
+    }
+    out
+}
+
+/// Pure filter: keep lines whose probe verdict is not `Some(false)`.
+/// Untested lines (`None`, e.g. after cancel) are retained so a cancelled
+/// run never throws away channels it never got to check.
+fn filter_channels_by_verdict(
+    channels: &[(String, String, Vec<String>)],
+    verdict: &HashMap<String, bool>,
+) -> (String, usize, usize) {
+    let mut out = String::new();
+    let mut last_group = String::new();
+    let mut kept_channels = 0usize;
+    let mut kept_urls = 0usize;
+    for (group, name, urls) in channels {
+        let kept: Vec<&String> = urls
+            .iter()
+            .filter(|u| verdict.get(*u).copied() != Some(false))
+            .collect();
+        if kept.is_empty() {
+            continue;
+        }
+        if last_group != *group {
+            out.push_str(group);
+            out.push_str(",#genre#\n");
+            last_group = group.clone();
+        }
+        out.push_str(name);
+        out.push(',');
+        out.push_str(
+            &kept
+                .iter()
+                .map(|u| u.as_str())
+                .collect::<Vec<_>>()
+                .join("#"),
+        );
+        out.push('\n');
+        kept_channels += 1;
+        kept_urls += kept.len();
+    }
+    (out, kept_channels, kept_urls)
+}
+
+async fn probe_live_url(url: &str) -> bool {
+    let mut headers = HashMap::new();
+    headers.insert("Accept".into(), "*/*".into());
+    headers.insert("Range".into(), "bytes=0-32767".into());
+    let resp = host_http_request(
+        "GET",
+        url,
+        &headers,
+        None,
+        None,
+        128 * 1024,
+        LIVE_PROBE_TIMEOUT_SECS,
+    )
+    .await;
+    let Ok(r) = resp else { return false };
+    let status = r.get("status").and_then(Value::as_u64).unwrap_or(0);
+    if !(200..300).contains(&status) {
+        return false;
+    }
+    let text = r.get("text").and_then(Value::as_str).unwrap_or("");
+    let ctype = r
+        .get("headers")
+        .and_then(Value::as_object)
+        .and_then(|h| {
+            h.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                .and_then(|(_, v)| v.as_str())
+        })
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let lower_url = url.to_ascii_lowercase();
+    if lower_url.contains(".m3u8") || ctype.contains("mpegurl") {
+        return text.contains("#EXTM3U");
+    }
+    if ctype.starts_with("video/") || ctype.starts_with("audio/") || ctype.contains("octet-stream") {
+        return true;
+    }
+    let t = text.trim_start();
+    if t.is_empty() {
+        return false;
+    }
+    // HTML error/landing pages are not playable streams.
+    let head: String = t.chars().take(64).collect::<String>().to_ascii_lowercase();
+    !(head.starts_with("<!doctype") || head.starts_with("<html"))
+}
+
+/// Probe every unique URL in a playlist and return the cleaned playlist
+/// (normalized txt, only reachable lines) plus statistics.
+/// `progress(tested, total, kept_so_far)` fires as results land.
+/// Cancelling keeps untested lines instead of discarding them.
+pub(crate) async fn probe_filter_live_playlist(
+    name: &str,
+    raw: &str,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    progress: impl Fn(usize, usize, usize) + Send + Sync + 'static,
+) -> (String, LiveProbeStats) {
+    use std::sync::atomic::Ordering;
+    let normalized = normalize_live_playlist(raw);
+    let channels = parse_normalized_channels(&normalized);
+    let mut unique: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for (_, _, urls) in &channels {
+        for u in urls {
+            if seen.insert(u.clone()) {
+                unique.push(u.clone());
+            }
+        }
+    }
+    let total_urls = unique.len();
+    progress(0, total_urls, 0);
+
+    let global = std::sync::Arc::new(tokio::sync::Semaphore::new(LIVE_PROBE_CONCURRENCY));
+    let host_sems: std::sync::Arc<std::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Semaphore>>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let mut join_set = tokio::task::JoinSet::new();
+    for url in unique {
+        let global = global.clone();
+        let host_sems = host_sems.clone();
+        let cancel = cancel.clone();
+        join_set.spawn(async move {
+            if cancel.load(Ordering::Relaxed) {
+                return (url, None);
+            }
+            let host = Url::parse(&url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_default();
+            let host_sem = {
+                let mut g = host_sems.lock().unwrap_or_else(|e| e.into_inner());
+                g.entry(host)
+                    .or_insert_with(|| {
+                        std::sync::Arc::new(tokio::sync::Semaphore::new(LIVE_PROBE_PER_HOST))
+                    })
+                    .clone()
+            };
+            let _g = global.acquire_owned().await.ok();
+            if cancel.load(Ordering::Relaxed) {
+                return (url, None);
+            }
+            let _h = host_sem.acquire_owned().await.ok();
+            if cancel.load(Ordering::Relaxed) {
+                return (url, None);
+            }
+            let ok = probe_live_url(&url).await;
+            (url, Some(ok))
+        });
+    }
+
+    let mut verdict: HashMap<String, bool> = HashMap::new();
+    let mut tested = 0usize;
+    let mut kept_so_far = 0usize;
+    while let Some(res) = join_set.join_next().await {
+        if let Ok((url, Some(ok))) = res {
+            tested += 1;
+            if ok {
+                kept_so_far += 1;
+            }
+            verdict.insert(url, ok);
+            if tested % 16 == 0 || tested == total_urls {
+                progress(tested, total_urls, kept_so_far);
+            }
+        }
+    }
+    progress(tested, total_urls, kept_so_far);
+    let cancelled = cancel.load(Ordering::Relaxed) && tested < total_urls;
+    let (cleaned, kept_channels, kept_urls) = filter_channels_by_verdict(&channels, &verdict);
+    let stats = LiveProbeStats {
+        name: name.to_string(),
+        total_channels: channels.len(),
+        kept_channels,
+        removed_channels: channels.len().saturating_sub(kept_channels),
+        total_urls,
+        kept_urls,
+        tested_urls: tested,
+        cancelled,
+    };
+    (cleaned, stats)
+}
+
+/// Take a staged embedded playlist out of the preview map (for probing).
+pub(crate) fn take_embedded_playlist(id: &str) -> Option<String> {
+    embedded_playlists()
+        .lock()
+        .ok()
+        .and_then(|mut g| g.remove(id))
+}
+
+pub(crate) fn put_embedded_playlist(id: &str, text: String) {
+    if let Ok(mut g) = embedded_playlists().lock() {
+        g.insert(id.to_string(), text);
+    }
+}
+
+pub(crate) enum LiveCodePlaylist {
+    Embedded(String),
+    Url(String),
+}
+
+fn extract_js_string(code: &str, marker: &str) -> Option<String> {
+    let start = code.find(marker)? + marker.len();
+    let rest = code[start..].trim_start();
+    let mut chars = rest.char_indices();
+    if chars.next()?.1 != '"' {
+        return None;
+    }
+    let mut escaped = false;
+    for (i, c) in chars {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == '"' {
+            return serde_json::from_str(&rest[..=i]).ok();
+        }
+    }
+    None
+}
+
+/// Recover the playlist embedded in (or referenced by) an installed live
+/// source package, so it can be re-probed and rebuilt cleaned.
+pub(crate) fn extract_live_playlist_from_code(code: &str) -> Option<LiveCodePlaylist> {
+    if let Some(gz_b64) = extract_js_string(code, "let EMBEDDED_GZ =") {
+        if !gz_b64.is_empty() {
+            let gz = B64_STD.decode(gz_b64).ok()?;
+            let mut text = String::new();
+            use std::io::Read as _;
+            flate2::read::GzDecoder::new(&gz[..])
+                .read_to_string(&mut text)
+                .ok()?;
+            if !text.is_empty() {
+                return Some(LiveCodePlaylist::Embedded(text));
+            }
+        }
+    }
+    let url = extract_js_string(code, "const LIVE_URL =")?;
+    if url.starts_with("http://") || url.starts_with("https://") {
+        return Some(LiveCodePlaylist::Url(url));
+    }
+    None
+}
+
+/// Rebuild a live package from a cleaned playlist, keeping id and name.
+pub(crate) fn build_cleaned_live_package(
+    id: &str,
+    name: &str,
+    cleaned: &str,
+) -> Result<SourcePackage, String> {
+    let site = SubscriptionSiteInput {
+        id: Some(id.to_string()),
+        name: name.to_string(),
+        api: "local://live-playlist.txt".into(),
+        kind: Some("live-embedded".into()),
+        probe_live: false,
+    };
+    build_live_package(&site, "", Some(cleaned))
+}
+
+/// Fetch a live playlist URL's text (for probing before import).
+pub(crate) async fn fetch_live_playlist_text(url: &str) -> Result<String, String> {
+    let mut headers = HashMap::new();
+    headers.insert("Accept".into(), "text/plain,*/*".into());
+    let resp = host_http_request("GET", url, &headers, None, None, 24 * 1024 * 1024, 30).await?;
+    let status = resp.get("status").and_then(Value::as_u64).unwrap_or(0);
+    if !(200..300).contains(&status) {
+        return Err(format!("HTTP {status}"));
+    }
+    Ok(resp
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1901,6 +2225,42 @@ mod tests {
     use crate::source::store::SourceStore;
     use serde_json::json;
     use std::sync::Arc;
+
+    #[test]
+    fn live_probe_filter_keeps_reachable_and_untested_drops_dead() {
+        let raw = "央视,#genre#\nCCTV1,http://a.example.com/1.m3u8#http://dead.example.com/1.m3u8\nCCTV2,http://dead.example.com/2.m3u8\n卫视,#genre#\n湖南卫视,http://b.example.com/hn.m3u8\n";
+        let normalized = normalize_live_playlist(raw);
+        let channels = parse_normalized_channels(&normalized);
+        assert_eq!(channels.len(), 3);
+        let mut verdict = HashMap::new();
+        verdict.insert("http://a.example.com/1.m3u8".to_string(), true);
+        verdict.insert("http://dead.example.com/1.m3u8".to_string(), false);
+        verdict.insert("http://dead.example.com/2.m3u8".to_string(), false);
+        // 湖南卫视 untested (cancelled run) must be retained.
+        let (cleaned, kept_channels, kept_urls) = filter_channels_by_verdict(&channels, &verdict);
+        assert_eq!(kept_channels, 2);
+        assert_eq!(kept_urls, 2);
+        assert!(cleaned.contains("CCTV1,http://a.example.com/1.m3u8"));
+        assert!(!cleaned.contains("CCTV2"));
+        assert!(!cleaned.contains("dead.example.com"));
+        assert!(cleaned.contains("湖南卫视,http://b.example.com/hn.m3u8"));
+    }
+
+    #[test]
+    fn live_package_playlist_extract_roundtrip() {
+        let pkg = build_cleaned_live_package(
+            "live.embedded.test",
+            "本地直播列表",
+            "央视,#genre#\nCCTV1,http://a.example.com/1.m3u8\n",
+        )
+        .expect("cleaned package builds");
+        match extract_live_playlist_from_code(&pkg.code) {
+            Some(LiveCodePlaylist::Embedded(text)) => {
+                assert!(text.contains("CCTV1,http://a.example.com/1.m3u8"));
+            }
+            _ => panic!("embedded playlist should extract"),
+        }
+    }
 
     fn encode_base58(input: &[u8]) -> String {
         let mut zeros = 0usize;
@@ -2021,7 +2381,7 @@ mod tests {
         let site = SubscriptionSiteInput {
             id: None,
             name: "测试采集站".into(),
-            api: "https://cms.example.com/api.php/provide/vod".into(), kind: None,
+            api: "https://cms.example.com/api.php/provide/vod".into(), kind: None, probe_live: false,
         };
         let pkg = build_maccms_package(&site, None).expect("valid maccms package");
         assert!(pkg.manifest.capabilities.home);
@@ -2140,7 +2500,7 @@ mod tests {
             id: Some("live.embedded.test".into()),
             name: "本地直播列表".into(),
             api: "local://live-playlist.txt".into(),
-            kind: Some("live-embedded".into()),
+            kind: Some("live-embedded".into()), probe_live: false,
         };
         let pkg = build_live_package(&site, "", Some(&raw)).expect("large playlist builds");
         assert!(
@@ -2181,7 +2541,7 @@ mod tests {
             id: None,
             name: "live.txt".into(),
             api: "https://example.com/live.txt".into(),
-            kind: Some("live-url".into()),
+            kind: Some("live-url".into()), probe_live: false,
         };
         let pkg = build_maccms_package(&site, None).expect("live url package");
         assert!(pkg.code.contains("maxResponseBytes:25165824"));

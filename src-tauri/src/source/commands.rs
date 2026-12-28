@@ -13,8 +13,11 @@ use super::runtime::{
 use super::share_link::emit_transfer_progress;
 use super::store::{CatalogSourceRecord, InstalledSourceSummary, SourceStateSnapshot};
 use super::subscription::{
-    build_maccms_package, parse_subscription, probe_maccms_channels, probe_subscription_site,
-    SubscriptionPreview, SubscriptionProbeResult, SubscriptionSiteInput, MAX_SUBSCRIPTION_ITEMS,
+    build_cleaned_live_package, build_maccms_package, extract_live_playlist_from_code,
+    fetch_live_playlist_text, parse_subscription, probe_filter_live_playlist,
+    probe_maccms_channels, probe_subscription_site, put_embedded_playlist,
+    take_embedded_playlist, LiveCodePlaylist, LiveProbeStats, SubscriptionPreview,
+    SubscriptionProbeResult, SubscriptionSiteInput, MAX_SUBSCRIPTION_ITEMS,
 };
 use super::verify::{verify_package, SignatureInfo};
 use super::store_arc;
@@ -23,7 +26,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
@@ -368,6 +371,8 @@ pub struct SubscriptionImportOutcome {
     pub imported: Vec<InstalledSourceSummary>,
     pub failed: Vec<SubscriptionImportFailure>,
     pub active_source_id: Option<String>,
+    #[serde(default)]
+    pub live_probe: Vec<LiveProbeStats>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -988,6 +993,101 @@ pub async fn source_probe_subscription(
     Ok(out.into_iter().map(|(_, r)| r).collect())
 }
 
+static LIVE_PROBE_CANCEL: AtomicBool = AtomicBool::new(false);
+static LIVE_PROBE_RUNNING: AtomicBool = AtomicBool::new(false);
+
+struct LiveProbeRunGuard;
+impl Drop for LiveProbeRunGuard {
+    fn drop(&mut self) {
+        LIVE_PROBE_RUNNING.store(false, Ordering::Relaxed);
+    }
+}
+
+fn begin_live_probe() -> Result<(Arc<AtomicBool>, LiveProbeRunGuard), String> {
+    if LIVE_PROBE_RUNNING.swap(true, Ordering::Relaxed) {
+        return Err(crate::i18n_err::key("error.liveProbeAlreadyRunning"));
+    }
+    LIVE_PROBE_CANCEL.store(false, Ordering::Relaxed);
+    // The engine checks this shared flag; the cancel command flips the static.
+    Ok((
+        Arc::new(AtomicBool::new(false)),
+        LiveProbeRunGuard,
+    ))
+}
+
+/// Bridge: engine takes an Arc flag, cancel command flips the static.
+/// A tiny watcher mirrors static -> arc while a probe runs.
+fn spawn_cancel_bridge(flag: Arc<AtomicBool>) {
+    tokio::spawn(async move {
+        while LIVE_PROBE_RUNNING.load(Ordering::Relaxed) {
+            if LIVE_PROBE_CANCEL.load(Ordering::Relaxed) {
+                flag.store(true, Ordering::Relaxed);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
+}
+
+#[tauri::command]
+pub fn source_cancel_live_probe() {
+    LIVE_PROBE_CANCEL.store(true, Ordering::Relaxed);
+}
+
+fn live_probe_progress(app: &tauri::AppHandle) -> impl Fn(usize, usize, usize) + Send + Sync + 'static {
+    let app = app.clone();
+    move |tested, total, _kept| {
+        let pct = if total > 0 {
+            ((tested * 100) / total) as u8
+        } else {
+            100
+        };
+        emit_transfer_progress(&app, "import", "probingLive", tested, total, Some(pct));
+    }
+}
+
+/// Re-probe an installed live source and rebuild it with only reachable
+/// channels. The original package stays untouched if nothing is reachable.
+#[tauri::command]
+pub async fn source_probe_live_cleanup(
+    app: tauri::AppHandle,
+    id: String,
+) -> Result<LiveProbeStats, String> {
+    let store = store_arc();
+    let pkg = store
+        .get_package(&id)
+        .ok_or_else(|| crate::i18n_err::key("error.sourceNotFound"))?;
+    let name = pkg.manifest.name.clone();
+    let raw = match extract_live_playlist_from_code(&pkg.code) {
+        Some(LiveCodePlaylist::Embedded(text)) => text,
+        Some(LiveCodePlaylist::Url(url)) => {
+            if url.to_ascii_lowercase().contains(".m3u8") {
+                // Single-stream source: probe it as a one-channel playlist.
+                format!("直播,#genre#\n{name},{url}\n")
+            } else {
+                fetch_live_playlist_text(&url).await?
+            }
+        }
+        None => return Err(crate::i18n_err::key("error.liveProbeNotLiveSource")),
+    };
+    let (cancel, _guard) = begin_live_probe()?;
+    spawn_cancel_bridge(cancel.clone());
+    let (cleaned, stats) =
+        probe_filter_live_playlist(&name, &raw, cancel, live_probe_progress(&app)).await;
+    if stats.kept_channels == 0 {
+        return Err(crate::i18n_err::key("error.liveProbeNoReachable"));
+    }
+    let new_pkg = Arc::new(build_cleaned_live_package(&id, &name, &cleaned)?);
+    let sig = verify_package(&new_pkg, store.allow_untrusted())?;
+    let was_active = store.snapshot().active_source_id.as_deref() == Some(id.as_str());
+    store.install(new_pkg, sig, false)?;
+    if was_active {
+        sync_active_source_side_effects(true).await;
+    }
+    emit_transfer_progress(&app, "import", "installing", 1, 1, Some(100));
+    Ok(stats)
+}
+
 #[tauri::command]
 pub async fn source_import_subscription(
     app: tauri::AppHandle,
@@ -1002,6 +1102,86 @@ pub async fn source_import_subscription(
             "error.sourceImportLimitExceeded",
             MAX_SUBSCRIPTION_ITEMS,
         ));
+    }
+
+    // Live playlists with probe_live: test every channel line first and
+    // import only reachable channels; dead lines/channels are discarded.
+    let mut items = items;
+    let mut live_probe_stats: Vec<LiveProbeStats> = Vec::new();
+    let mut live_failed: Vec<SubscriptionImportFailure> = Vec::new();
+    let is_live = |i: &SubscriptionSiteInput| {
+        i.probe_live
+            && matches!(i.kind.as_deref(), Some("live-embedded") | Some("live-url"))
+    };
+    if items.iter().any(is_live) {
+        let (cancel, _guard) = begin_live_probe()?;
+        spawn_cancel_bridge(cancel.clone());
+        let mut kept_items: Vec<SubscriptionSiteInput> = Vec::with_capacity(items.len());
+        for mut item in items.into_iter() {
+            if !is_live(&item) {
+                kept_items.push(item);
+                continue;
+            }
+            let raw = if item.kind.as_deref() == Some("live-embedded") {
+                item.id.as_deref().and_then(take_embedded_playlist)
+            } else if item.api.to_ascii_lowercase().contains(".m3u8") {
+                Some(format!("直播,#genre#\n{},{}\n", item.name, item.api.trim()))
+            } else {
+                match fetch_live_playlist_text(item.api.trim()).await {
+                    Ok(t) => Some(t),
+                    Err(e) => {
+                        live_failed.push(SubscriptionImportFailure {
+                            name: item.name.clone(),
+                            api: item.api.clone(),
+                            error: e,
+                        });
+                        None
+                    }
+                }
+            };
+            let Some(raw) = raw else {
+                if item.kind.as_deref() == Some("live-embedded") {
+                    // Staged text missing: let the normal build path report it.
+                    kept_items.push(item);
+                }
+                continue;
+            };
+            let (cleaned, stats) = probe_filter_live_playlist(
+                &item.name,
+                &raw,
+                cancel.clone(),
+                live_probe_progress(&app),
+            )
+            .await;
+            let no_reachable = stats.kept_channels == 0;
+            live_probe_stats.push(stats);
+            if no_reachable {
+                live_failed.push(SubscriptionImportFailure {
+                    name: item.name.clone(),
+                    api: item.api.clone(),
+                    error: crate::i18n_err::key("error.liveProbeNoReachable"),
+                });
+                continue;
+            }
+            // Store the cleaned snapshot as an embedded playlist under the
+            // item id (live-url items become a cleaned snapshot source).
+            let id = item
+                .id
+                .clone()
+                .unwrap_or_else(|| format!("live.embedded.{}", live_probe_stats.len()));
+            put_embedded_playlist(&id, cleaned);
+            item.id = Some(id);
+            item.kind = Some("live-embedded".into());
+            kept_items.push(item);
+        }
+        items = kept_items;
+        if items.is_empty() {
+            let first_err = live_failed
+                .first()
+                .map(|f| f.error.clone())
+                .unwrap_or_else(|| crate::i18n_err::key("error.liveProbeNoReachable"));
+            return Err(first_err);
+        }
     }
 
     let total = items.len();
@@ -1106,10 +1286,13 @@ pub async fn source_import_subscription(
 
     sync_active_source_side_effects(true).await;
     let active_source_id = store.snapshot().active_source_id;
+    let mut failed = failed;
+    failed.extend(live_failed);
     Ok(SubscriptionImportOutcome {
         imported,
         failed,
         active_source_id,
+        live_probe: live_probe_stats,
     })
 }
 

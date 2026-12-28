@@ -454,10 +454,21 @@ export default function SourceManager({
       setDraft("");
       notifySourceChanged(await load());
       if (failedNote) setError(failedNote);
+      const probeNote = (res.liveProbe ?? [])
+        .map((s) =>
+          tr(
+            s.cancelled ? "source.liveProbeCancelled" : "source.liveProbeDone",
+            s.keptChannels,
+            s.totalChannels,
+            s.removedChannels,
+          ),
+        )
+        .join(" · ");
       toast(
-        res.failed.length > 0
+        (res.failed.length > 0
           ? tr("app.importedVideoSourcesFailed", res.imported.length, res.failed.length)
-          : tr("app.importedVideoSources", res.imported.length),
+          : tr("app.importedVideoSources", res.imported.length)) +
+          (probeNote ? ` · ${probeNote}` : ""),
         res.failed.length > 0 ? "info" : "ok",
       );
     } catch (e) {
@@ -558,6 +569,28 @@ export default function SourceManager({
       } else {
         toast(tr("source.upToDateV", res.fromVersion), "ok");
       }
+    } catch (e) {
+      setError(formatSourceImportError(e).message);
+    } finally {
+      setActionId("");
+    }
+  };
+
+  const probeLiveCleanup = async (id: string) => {
+    setActionId(`probe:${id}`);
+    setError("");
+    try {
+      const stats = await api.sourceProbeLiveCleanup(id);
+      notifySourceChanged(await load());
+      toast(
+        tr(
+          stats.cancelled ? "source.liveProbeCancelled" : "source.liveProbeDone",
+          stats.keptChannels,
+          stats.totalChannels,
+          stats.removedChannels,
+        ),
+        "ok",
+      );
     } catch (e) {
       setError(formatSourceImportError(e).message);
     } finally {
@@ -980,6 +1013,21 @@ export default function SourceManager({
         >
           <span className="src-menu-icon" aria-hidden="true"><IShield size={15} /></span>
           <span className="src-menu-label">{tr("source.siteAccess")}</span>
+        </Button>
+      )}
+      {activeMenuSource.id.startsWith("live.") && (
+        <Button
+          role="menuitem"
+          disabled={sourceActionsBusy}
+          className="src-menu-item"
+          onClick={() => {
+            const id = activeMenuSource.id;
+            closeMenu(true);
+            void probeLiveCleanup(id);
+          }}
+        >
+          <span className="src-menu-icon" aria-hidden="true"><IBoltF size={15} /></span>
+          <span className="src-menu-label">{tr("source.probeLiveCleanup")}</span>
         </Button>
       )}
       {activeMenuSource.updateUrls.length > 0 && (
@@ -1555,6 +1603,16 @@ export default function SourceManager({
                 </div>
 
                 <LiveSourceTransferProgress kind="export" active={actionId === `share:${src.id}`} />
+                <LiveSourceTransferProgress kind="import" active={actionId === `probe:${src.id}`} />
+                {actionId === `probe:${src.id}` && (
+                  <Button
+                    variant="secondary"
+                    onClick={() => { void api.sourceCancelLiveProbe().catch(() => {}); }}
+                    className="src-card-btn"
+                  >
+                    <span className="text-amber">{tr("source.stopLiveProbe")}</span>
+                  </Button>
+                )}
 
                 {entry.note && <p className="src-card-note">{entry.note}</p>}
 
