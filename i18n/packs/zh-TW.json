@@ -2630,6 +2630,7 @@
     "source.probingLive": "正在測活頻道線路（{0}/{1}）",
     "source.stopLiveProbe": "停止測活（保留未測）",
     "source.liveProbeDone": "測活完成：保留 {0}/{1} 個頻道，拋棄 {2} 個",
-    "source.liveProbeCancelled": "測活已停止：保留 {0}/{1} 個頻道（含未測），拋棄 {2} 個"
+    "source.liveProbeCancelled": "測活已停止：保留 {0}/{1} 個頻道（含未測），拋棄 {2} 個",
+    "source.aggregateLiveOnImport": "聚合多個直播源為一個（分組按源區分；取消則每連結一源）"
   }
 }

@@ -1204,6 +1204,7 @@ export type SubscriptionSiteInput = {
   api: string;
   kind?: string;
   probeLive?: boolean;
+  aggregateLive?: boolean;
 };
 
 export type LiveProbeStats = {

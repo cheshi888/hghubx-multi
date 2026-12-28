@@ -75,6 +75,10 @@ pub struct SubscriptionSiteInput {
     /// only reachable lines (channels with no reachable line are dropped).
     #[serde(default)]
     pub probe_live: bool,
+    /// Live playlists only: merge all flagged live items into one aggregated
+    /// source (groups prefixed by source name) instead of one source each.
+    #[serde(default)]
+    pub aggregate_live: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1502,7 +1506,9 @@ module.exports={
 };
 "##;
 const LIVE_ADAPTER_BODY_JS: &str = r##"function cleanUrl(u){return String(u||"").trim().replace(/\$\([^)]*\)\s*$/,"").trim();}
-let cacheText=null;let synthetic=false;let m3uMode=false;
+let cacheText=null;let synthetic=false;let m3uMode=false;let probeMeta=null;
+function stripUntested(name){const m=/〔未测〕\s*$/.exec(name);return m?{name:name.slice(0,m.index).trim(),untested:true}:{name:name,untested:false};}
+function statusTag(untested){return untested?"未测":"已连通";}
 function loadText(){
  if(cacheText!==null)return cacheText;
  if(EMBEDDED_GZ){
@@ -1516,6 +1522,7 @@ function loadText(){
    if(/^\s*#EXTM3U/.test(cacheText)&&cacheText.indexOf("#EXTINF")<0){synthetic=true;cacheText="";}
  }
  m3uMode=/^\s*#EXTM3U/.test(cacheText)&&cacheText.indexOf("#EXTINF")>=0;
+ const pm=/^#hgprobe\s+(\{[^\n]*\})/.exec(cacheText);if(pm){try{probeMeta=JSON.parse(pm[1]);}catch(e){}}
  return cacheText;
 }
 function makeUrls(rest){
@@ -1541,27 +1548,28 @@ function scan(cb){
      }else{
        const gm=/^(.+?),\s*#genre#\s*$/.exec(line);
        if(gm){group=gm[1].trim()||group;}
-       else{const ci=line.indexOf(",");if(ci>0){const name=line.slice(0,ci).trim();const urls=makeUrls(line.slice(ci+1));if(name&&urls.length){if(cb({name:name,group:group,urls:urls},idx++,linePos)===false)return;}}}
+       else if(line.indexOf("#hgprobe")===0){/* probe metadata */}
+       else{const ci=line.indexOf(",");if(ci>0){const st=stripUntested(line.slice(0,ci).trim());const urls=makeUrls(line.slice(ci+1));if(st.name&&urls.length){if(cb({name:st.name,group:group,urls:urls,untested:st.untested},idx++,linePos)===false)return;}}}
      }
    }
    if(nl>=len)break;
  }
 }
-function card(c,i){return{id:i+1,title:c.name,cover:"",description:c.group,tags:[c.group],score:0,episode_count:c.urls.length,total_episodes:c.urls.length,duration:"直播",hot:0,like_count:0,collect_count:0,comment_count:0,is_finished:false,is_original:0,created_at:""};}
+function card(c,i){return{id:i+1,title:c.name,cover:"",description:c.group,tags:probeMeta?[c.group,statusTag(c.untested)]:[c.group],score:0,episode_count:c.urls.length,total_episodes:c.urls.length,duration:"直播",hot:0,like_count:0,collect_count:0,comment_count:0,is_finished:false,is_original:0,created_at:""};}
 let index=null;
 function ensureIndex(){
  if(index)return index;
- const pos=[];const names=[];const groups=[];const counts=[];
- scan((c,i,p)=>{pos.push(p||0);names.push(c.name);groups.push(c.group);counts.push(c.urls.length);});
- index={pos:pos,names:names,groups:groups,counts:counts,total:names.length};
+ const pos=[];const names=[];const groups=[];const counts=[];const untested=[];
+ scan((c,i,p)=>{pos.push(p||0);names.push(c.name);groups.push(c.group);counts.push(c.urls.length);untested.push(!!c.untested);});
+ index={pos:pos,names:names,groups:groups,counts:counts,untested:untested,total:names.length};
  return index;
 }
-function cardAt(ix,i){return{id:i+1,title:ix.names[i],cover:"",description:ix.groups[i],tags:[ix.groups[i]],score:0,episode_count:ix.counts[i],total_episodes:ix.counts[i],duration:"直播",hot:0,like_count:0,collect_count:0,comment_count:0,is_finished:false,is_original:0,created_at:""};}
+function cardAt(ix,i){return{id:i+1,title:ix.names[i],cover:"",description:ix.groups[i],tags:probeMeta?[ix.groups[i],statusTag(ix.untested[i])]:[ix.groups[i]],score:0,episode_count:ix.counts[i],total_episodes:ix.counts[i],duration:"直播",hot:0,like_count:0,collect_count:0,comment_count:0,is_finished:false,is_original:0,created_at:""};}
 function collect(filter,page,size){
  page=Math.max(1,Number(page)||1);size=Math.max(1,Number(size)||20);
  const ix=ensureIndex();const start=(page-1)*size;const items=[];let total=0;
  for(let i=0;i<ix.total;i++){
-   if(filter&&!filter(ix.names[i],ix.groups[i]))continue;
+   if(filter&&!filter(ix.names[i],ix.groups[i],ix.untested[i]))continue;
    const n=total++;if(n>=start&&items.length<size)items.push(cardAt(ix,i));
  }
  return{items:items,pagination:{page:page,pages:Math.max(1,Math.ceil(total/size)),size:size,total:total}};
@@ -1573,7 +1581,7 @@ function findChannel(id){
  const text=loadText();let nl=text.indexOf("\n",ix.pos[want]);if(nl<0)nl=text.length;
  const line=text.slice(ix.pos[want],nl).trim();
  const urls=m3uMode?makeUrls(line):makeUrls(line.slice(line.indexOf(",")+1));
- return{name:ix.names[want],group:ix.groups[want],urls:urls};
+ return{name:ix.names[want],group:ix.groups[want],urls:urls,untested:ix.untested[want]};
 }
 module.exports={
  init(){return{ok:true,protocol:"live-playlist"};},
@@ -1581,9 +1589,9 @@ module.exports={
  category({cate="",page=1,size=20}={}){const r=collect((n,g)=>!cate||g===cate,page,size);return r.pagination.total?r:collect(null,page,size);},
  topics(){const ix=ensureIndex();const seen={};const items=[];for(let i=0;i<ix.total&&items.length<1000;i++){const g=ix.groups[i];if(!seen[g]){seen[g]=1;items.push({id:items.length+1,title:g,slug:g,cover:""});}}return{items:items};},
  topic({slug="",page=1,size=20}={}){const videos=collect((n,g)=>g===slug,page,size);return{topic:{id:0,title:String(slug),slug:String(slug),cover:""},videos:videos};},
- search({q="",page=1,size=20}={}){const kw=String(q||"").trim().toLowerCase();if(!kw)return{items:[],pagination:{page:1,pages:1,size:size,total:0},keyword:""};const r=collect((n,g)=>n.toLowerCase().indexOf(kw)>=0||g.toLowerCase().indexOf(kw)>=0,page,size);return{items:r.items,pagination:r.pagination,keyword:q};},
+ search({q="",page=1,size=20}={}){let kw=String(q||"").trim();let want=null;if(kw.indexOf("已连通")===0){want=false;kw=kw.slice(3).trim();}else if(kw.indexOf("未测")===0){want=true;kw=kw.slice(2).trim();}const low=kw.toLowerCase();if(!low&&want===null)return{items:[],pagination:{page:1,pages:1,size:size,total:0},keyword:""};const r=collect((n,g,u)=>(want===null||u===want)&&(!low||n.toLowerCase().indexOf(low)>=0||g.toLowerCase().indexOf(low)>=0),page,size);return{items:r.items,pagination:r.pagination,keyword:q};},
  detail({id}){const i=Number(id)-1;const c=findChannel(id);if(!c)throw new Error("error.maccmsVideoNotFound");
-  return Object.assign({},card(c,i),{duration:0,episodes:c.urls.map((u,j)=>({ep_num:j+1,title:"线路"+(j+1),duration:0,status:1})),counts:{like:0,collect:0,comment:0,hot:0},author:{id:0,name:host.info.name},video_url:c.urls[0]});},
+  return Object.assign({},card(c,i),{duration:0,episodes:c.urls.map((u,j)=>({ep_num:j+1,title:"线路"+(j+1)+(probeMeta?" · "+statusTag(c.untested):""),duration:0,status:1})),counts:{like:0,collect:0,comment:0,hot:0},author:{id:0,name:host.info.name},video_url:c.urls[0]});},
  playback({id,ep=1}){const c=findChannel(id);if(!c)throw new Error("error.maccmsPlayUrlNotFound");const epNum=Math.max(1,Number(ep)||1);const url=c.urls[epNum-1]||c.urls[0];
   return{id:String(id),ep:epNum,duration:0,title:c.name,video_url:url};}
 };
@@ -1970,6 +1978,9 @@ fn filter_channels_by_verdict(
             last_group = group.clone();
         }
         out.push_str(name);
+        if kept.iter().any(|u| !verdict.contains_key(*u)) {
+            out.push_str("〔未测〕");
+        }
         out.push(',');
         out.push_str(
             &kept
@@ -2110,7 +2121,11 @@ pub(crate) async fn probe_filter_live_playlist(
     }
     progress(tested, total_urls, kept_so_far);
     let cancelled = cancel.load(Ordering::Relaxed) && tested < total_urls;
-    let (cleaned, kept_channels, kept_urls) = filter_channels_by_verdict(&channels, &verdict);
+    let (body, kept_channels, kept_urls) = filter_channels_by_verdict(&channels, &verdict);
+    let cleaned = format!(
+        "#hgprobe {{\"kept\":{kept_channels},\"total\":{},\"cancelled\":{cancelled}}}\n{body}",
+        channels.len()
+    );
     let stats = LiveProbeStats {
         name: name.to_string(),
         total_channels: channels.len(),
@@ -2122,6 +2137,72 @@ pub(crate) async fn probe_filter_live_playlist(
         cancelled,
     };
     (cleaned, stats)
+}
+
+
+/// Merge several live playlists into one aggregated playlist.
+/// Groups are prefixed with the source name (`源名 · 分组`) so the menu
+/// stays multi-level and clear: source/group -> channel -> lines.
+/// Same group+channel across parts merges line URLs (deduped, m3u8 first).
+pub(crate) fn merge_live_playlists(parts: &[(String, String)]) -> String {
+    let mut order: Vec<(String, String)> = Vec::new();
+    let mut merged: HashMap<(String, String), Vec<String>> = HashMap::new();
+    for (source_name, raw) in parts {
+        let normalized = normalize_live_playlist(raw);
+        for (group, name, urls) in parse_normalized_channels(&normalized) {
+            let label: String = format!("{} · {}", source_name.trim(), group)
+                .chars()
+                .filter(|&c| c != '<' && c != '>' && c != ',')
+                .take(64)
+                .collect();
+            let label = label.trim().to_string();
+            let key = (label, name);
+            let entry = merged.entry(key.clone()).or_insert_with(|| {
+                order.push(key);
+                Vec::new()
+            });
+            for u in urls {
+                if !entry.contains(&u) && entry.len() < 64 {
+                    entry.push(u);
+                }
+            }
+        }
+    }
+    let mut out = String::new();
+    let mut last_group = String::new();
+    // Group-contiguous output: sort keys by first-seen group order, stable.
+    let mut group_order: Vec<String> = Vec::new();
+    for (g, _) in &order {
+        if !group_order.contains(g) {
+            group_order.push(g.clone());
+        }
+    }
+    for group in &group_order {
+        for key in order.iter().filter(|(g, _)| g == group) {
+            let urls = &merged[key];
+            if urls.is_empty() {
+                continue;
+            }
+            if last_group != *group {
+                out.push_str(group);
+                out.push_str(",#genre#\n");
+                last_group = group.clone();
+            }
+            let mut sorted = urls.clone();
+            sorted.sort_by_key(|u| {
+                if u.to_ascii_lowercase().contains(".m3u8") {
+                    0
+                } else {
+                    1
+                }
+            });
+            out.push_str(&key.1);
+            out.push(',');
+            out.push_str(&sorted.join("#"));
+            out.push('\n');
+        }
+    }
+    out
 }
 
 /// Take a staged embedded playlist out of the preview map (for probing).
@@ -2197,7 +2278,7 @@ pub(crate) fn build_cleaned_live_package(
         name: name.to_string(),
         api: "local://live-playlist.txt".into(),
         kind: Some("live-embedded".into()),
-        probe_live: false,
+        probe_live: false, aggregate_live: false,
     };
     build_live_package(&site, "", Some(cleaned))
 }
@@ -2243,7 +2324,7 @@ mod tests {
         assert!(cleaned.contains("CCTV1,http://a.example.com/1.m3u8"));
         assert!(!cleaned.contains("CCTV2"));
         assert!(!cleaned.contains("dead.example.com"));
-        assert!(cleaned.contains("湖南卫视,http://b.example.com/hn.m3u8"));
+        assert!(cleaned.contains("湖南卫视〔未测〕,http://b.example.com/hn.m3u8"));
     }
 
     #[test]
@@ -2260,6 +2341,18 @@ mod tests {
             }
             _ => panic!("embedded playlist should extract"),
         }
+    }
+
+    #[test]
+    fn merge_live_playlists_prefixes_groups_and_merges_lines() {
+        let a = "央视,#genre#\nCCTV1,http://a.example.com/1.m3u8\n".to_string();
+        let b = "央视,#genre#\nCCTV1,http://b.example.com/1.m3u8#http://a.example.com/1.m3u8\nCCTV2,http://b.example.com/2.m3u8\n".to_string();
+        let merged = merge_live_playlists(&[("源甲".into(), a), ("源乙".into(), b)]);
+        assert!(merged.contains("源甲 · 央视,#genre#"));
+        assert!(merged.contains("源乙 · 央视,#genre#"));
+        assert!(merged.contains("CCTV2,http://b.example.com/2.m3u8"));
+        // Same channel under different source groups stays separate listings.
+        assert_eq!(merged.matches("CCTV1,").count(), 2);
     }
 
     fn encode_base58(input: &[u8]) -> String {
@@ -2381,7 +2474,7 @@ mod tests {
         let site = SubscriptionSiteInput {
             id: None,
             name: "测试采集站".into(),
-            api: "https://cms.example.com/api.php/provide/vod".into(), kind: None, probe_live: false,
+            api: "https://cms.example.com/api.php/provide/vod".into(), kind: None, probe_live: false, aggregate_live: false,
         };
         let pkg = build_maccms_package(&site, None).expect("valid maccms package");
         assert!(pkg.manifest.capabilities.home);
@@ -2500,7 +2593,7 @@ mod tests {
             id: Some("live.embedded.test".into()),
             name: "本地直播列表".into(),
             api: "local://live-playlist.txt".into(),
-            kind: Some("live-embedded".into()), probe_live: false,
+            kind: Some("live-embedded".into()), probe_live: false, aggregate_live: false,
         };
         let pkg = build_live_package(&site, "", Some(&raw)).expect("large playlist builds");
         assert!(
@@ -2541,7 +2634,7 @@ mod tests {
             id: None,
             name: "live.txt".into(),
             api: "https://example.com/live.txt".into(),
-            kind: Some("live-url".into()), probe_live: false,
+            kind: Some("live-url".into()), probe_live: false, aggregate_live: false,
         };
         let pkg = build_maccms_package(&site, None).expect("live url package");
         assert!(pkg.code.contains("maxResponseBytes:25165824"));

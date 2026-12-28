@@ -71,9 +71,11 @@ export default function SubscriptionPicker({
   const [probeDone, setProbeDone] = useState(0);
   const [onlyAvailable, setOnlyAvailable] = useState(false);
   const [probeLive, setProbeLive] = useState(true);
-  const hasLiveItems = preview.items.some(
+  const [aggregateLive, setAggregateLive] = useState(true);
+  const liveItemCount = preview.items.filter(
     (item) => item.kind === "live-embedded" || item.kind === "live-url",
-  );
+  ).length;
+  const hasLiveItems = liveItemCount > 0;
   const probeRunRef = useRef(0);
 
   useEffect(() => () => {
@@ -213,6 +215,7 @@ export default function SubscriptionPicker({
         api: url,
         kind,
         probeLive: probeLive && (kind === "live-embedded" || kind === "live-url"),
+        aggregateLive: aggregateLive && (kind === "live-embedded" || kind === "live-url"),
       }));
     if (chosen.length) void onConfirm(chosen);
   };
@@ -372,6 +375,16 @@ export default function SubscriptionPicker({
             onChange={() => setProbeLive((v) => !v)}
           />
           <span className="text-[12.5px] text-on">{tr("source.probeLiveOnImport")}</span>
+        </label>
+      )}
+      {liveItemCount > 1 && (
+        <label className="flex min-h-11 items-center gap-2.5 px-2.5 py-2 rounded-(--r-sm) bg-s3/70 cursor-pointer select-none">
+          <SourceCheckbox
+            checked={aggregateLive}
+            disabled={busy}
+            onChange={() => setAggregateLive((v) => !v)}
+          />
+          <span className="text-[12.5px] text-on">{tr("source.aggregateLiveOnImport")}</span>
         </label>
       )}
 

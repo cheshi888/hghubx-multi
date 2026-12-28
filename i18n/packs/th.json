@@ -2235,6 +2235,7 @@
     "source.probingLive": "Probing channel lines ({0}/{1})",
     "source.stopLiveProbe": "Stop probing (keep untested)",
     "source.liveProbeDone": "Probe done: kept {0}/{1} channels, dropped {2}",
-    "source.liveProbeCancelled": "Probe stopped: kept {0}/{1} channels (incl. untested), dropped {2}"
+    "source.liveProbeCancelled": "Probe stopped: kept {0}/{1} channels (incl. untested), dropped {2}",
+    "source.aggregateLiveOnImport": "Aggregate live sources into one (groups per source; off = one source per link)"
   }
 }

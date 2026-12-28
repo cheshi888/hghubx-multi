@@ -14,7 +14,7 @@ use super::share_link::emit_transfer_progress;
 use super::store::{CatalogSourceRecord, InstalledSourceSummary, SourceStateSnapshot};
 use super::subscription::{
     build_cleaned_live_package, build_maccms_package, extract_live_playlist_from_code,
-    fetch_live_playlist_text, parse_subscription, probe_filter_live_playlist,
+    fetch_live_playlist_text, merge_live_playlists, parse_subscription, probe_filter_live_playlist,
     probe_maccms_channels, probe_subscription_site, put_embedded_playlist,
     take_embedded_playlist, LiveCodePlaylist, LiveProbeStats, SubscriptionPreview,
     SubscriptionProbeResult, SubscriptionSiteInput, MAX_SUBSCRIPTION_ITEMS,
@@ -1110,13 +1110,14 @@ pub async fn source_import_subscription(
     let mut live_probe_stats: Vec<LiveProbeStats> = Vec::new();
     let mut live_failed: Vec<SubscriptionImportFailure> = Vec::new();
     let is_live = |i: &SubscriptionSiteInput| {
-        i.probe_live
+        (i.probe_live || i.aggregate_live)
             && matches!(i.kind.as_deref(), Some("live-embedded") | Some("live-url"))
     };
     if items.iter().any(is_live) {
         let (cancel, _guard) = begin_live_probe()?;
         spawn_cancel_bridge(cancel.clone());
         let mut kept_items: Vec<SubscriptionSiteInput> = Vec::with_capacity(items.len());
+        let mut aggregate_parts: Vec<(String, String)> = Vec::new();
         for mut item in items.into_iter() {
             if !is_live(&item) {
                 kept_items.push(item);
@@ -1146,21 +1147,30 @@ pub async fn source_import_subscription(
                 }
                 continue;
             };
-            let (cleaned, stats) = probe_filter_live_playlist(
-                &item.name,
-                &raw,
-                cancel.clone(),
-                live_probe_progress(&app),
-            )
-            .await;
-            let no_reachable = stats.kept_channels == 0;
-            live_probe_stats.push(stats);
+            let (cleaned, no_reachable) = if item.probe_live {
+                let (cleaned, stats) = probe_filter_live_playlist(
+                    &item.name,
+                    &raw,
+                    cancel.clone(),
+                    live_probe_progress(&app),
+                )
+                .await;
+                let no_reachable = stats.kept_channels == 0;
+                live_probe_stats.push(stats);
+                (cleaned, no_reachable)
+            } else {
+                (raw, false)
+            };
             if no_reachable {
                 live_failed.push(SubscriptionImportFailure {
                     name: item.name.clone(),
                     api: item.api.clone(),
                     error: crate::i18n_err::key("error.liveProbeNoReachable"),
                 });
+                continue;
+            }
+            if item.aggregate_live {
+                aggregate_parts.push((item.name.clone(), cleaned));
                 continue;
             }
             // Store the cleaned snapshot as an embedded playlist under the
@@ -1173,6 +1183,33 @@ pub async fn source_import_subscription(
             item.id = Some(id);
             item.kind = Some("live-embedded".into());
             kept_items.push(item);
+        }
+        if !aggregate_parts.is_empty() {
+            let merged = merge_live_playlists(&aggregate_parts);
+            if merged.is_empty() {
+                live_failed.push(SubscriptionImportFailure {
+                    name: "直播聚合".into(),
+                    api: String::new(),
+                    error: crate::i18n_err::key("error.liveProbeNoReachable"),
+                });
+            } else {
+                let agg_id = {
+                    use std::collections::hash_map::DefaultHasher;
+                    use std::hash::{Hash, Hasher};
+                    let mut h = DefaultHasher::new();
+                    merged.hash(&mut h);
+                    format!("live.embedded.agg{:x}", h.finish() & 0xffff_ffff)
+                };
+                put_embedded_playlist(&agg_id, merged);
+                kept_items.push(SubscriptionSiteInput {
+                    id: Some(agg_id),
+                    name: format!("直播聚合（{}源）", aggregate_parts.len()),
+                    api: "local://live-playlist.txt".into(),
+                    kind: Some("live-embedded".into()),
+                    probe_live: false,
+                    aggregate_live: false,
+                });
+            }
         }
         items = kept_items;
         if items.is_empty() {
