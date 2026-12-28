@@ -1640,7 +1640,16 @@ fn normalize_live_playlist(raw: &str) -> String {
             return;
         }
         urls.sort_by_key(|u| if u.to_ascii_lowercase().contains(".m3u8") { 0 } else { 1 });
-        let group = group.trim().replace(',', " ");
+        // Keep group names within catalog id/label limits (64 chars, no <>) so a
+        // large playlist import never fails package validation on one group.
+        let group: String = group
+            .trim()
+            .chars()
+            .map(|c| if c == ',' { ' ' } else { c })
+            .filter(|&c| c != '<' && c != '>')
+            .take(64)
+            .collect();
+        let group = group.trim().to_string();
         let group = if group.is_empty() { "直播".to_string() } else { group };
         let mut line = String::with_capacity(name.len() + rest.len() + 2);
         line.push_str(name);
@@ -1753,6 +1762,9 @@ fn build_live_package(site: &SubscriptionSiteInput, url: &str, embedded: Option<
             let mut channels = Vec::new();
             for line in normalized.lines() {
                 if let Some(g) = line.strip_suffix(",#genre#") {
+                    // Catalog ids/labels are capped at 64 chars and must not contain <>;
+                    // sanitize instead of failing the whole large-playlist import.
+                    let g: String = g.trim().chars().filter(|&c| c != '<' && c != '>').take(64).collect();
                     let g = g.trim();
                     if !g.is_empty() && seen.insert(g.to_string()) {
                         channels.push(CatalogChannel{ id:g.to_string(), label:g.to_string(), kind:Some("video".into()), icon:None, sorts:vec![], preview:None });
@@ -2108,8 +2120,11 @@ mod tests {
         // ~10 MB txt like the reported file: many channels, duplicate lines,
         // non-http entries that must be stripped during normalization.
         let mut raw = String::with_capacity(11 * 1024 * 1024);
-        raw.push_str("央视,#genre#\n");
+        // 52 groups like the reported deduped file: catalog.channels must not cap at 24.
         for i in 0..30_000usize {
+            if i % 577 == 0 {
+                raw.push_str(&format!("分组{},#genre#\n", i / 577));
+            }
             raw.push_str(&format!(
                 "频道{i},http://cdn{i}.example.com/live/{i}/index.m3u8#http://cdn{i}.example.com/live/{i}/index.m3u8#rtp://239.0.0.1:8008#https://backup.example.com/{i}.m3u8\n"
             ));
@@ -2135,6 +2150,11 @@ mod tests {
             raw.len()
         );
         validate_package(&pkg).expect("within raised code cap");
+        assert_eq!(
+            pkg.manifest.catalog.as_ref().map(|c| c.channels.len()),
+            Some(52),
+            "all playlist groups become catalog channels"
+        );
 
         let store = Arc::new(SourceStore::new());
         let home = invoke_source(store.clone(), pkg.clone(), "home", json!({"page": 2, "size": 5}), Some(12))

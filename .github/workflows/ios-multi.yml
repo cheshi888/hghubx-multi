@@ -34,7 +34,7 @@ jobs:
       - uses: ./.github/actions/setup-ios-project
       - name: Build unsigned IPA
         env:
-          APP_VERSION: "3.11.2"
+          APP_VERSION: "3.11.3"
         run: bash scripts/build-ios-unsigned.sh "$APP_VERSION" && ls -lh artifacts/
       - uses: actions/upload-artifact@v4
         with:
