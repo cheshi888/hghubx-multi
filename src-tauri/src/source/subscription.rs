@@ -395,21 +395,124 @@ fn is_subscription_json(val: &Value) -> bool {
         || obj.get("sites").and_then(Value::as_array).is_some()
 }
 
+/// TVBox configs in the wild are often JSON-with-comments: a leading `// ...` banner line,
+/// `/* ... */` blocks, and trailing commas. Strip those (outside string literals, so URLs
+/// like `https://...` survive) so strict `serde_json` can parse them.
+fn normalize_lenient_json(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut in_string = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            // Copy the whole UTF-8 char; handle escapes so `\"` does not end the string.
+            let ch_len = utf8_len(b);
+            out.push_str(&text[i..(i + ch_len).min(text.len())]);
+            i += ch_len;
+            if b == b'\\' && i < bytes.len() {
+                let esc_len = utf8_len(bytes[i]);
+                out.push_str(&text[i..(i + esc_len).min(text.len())]);
+                i += esc_len;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_string = true;
+                out.push('"');
+                i += 1;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                out.push(' ');
+            }
+            b',' => {
+                // Drop trailing commas: `,]` / `,}` (allowing whitespace/comments between).
+                let mut j = i + 1;
+                loop {
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if bytes.get(j) == Some(&b'/') && bytes.get(j + 1) == Some(&b'/') {
+                        while j < bytes.len() && bytes[j] != b'\n' {
+                            j += 1;
+                        }
+                    } else if bytes.get(j) == Some(&b'/') && bytes.get(j + 1) == Some(&b'*') {
+                        j += 2;
+                        while j + 1 < bytes.len() && !(bytes[j] == b'*' && bytes[j + 1] == b'/') {
+                            j += 1;
+                        }
+                        j = (j + 2).min(bytes.len());
+                    } else {
+                        break;
+                    }
+                }
+                if matches!(bytes.get(j), Some(b']') | Some(b'}')) {
+                    i += 1;
+                } else {
+                    out.push(',');
+                    i += 1;
+                }
+            }
+            _ => {
+                let ch_len = utf8_len(b);
+                out.push_str(&text[i..(i + ch_len).min(text.len())]);
+                i += ch_len;
+            }
+        }
+    }
+    out
+}
+
+fn utf8_len(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if first >= 0xF0 {
+        4
+    } else if first >= 0xE0 {
+        3
+    } else if first >= 0xC0 {
+        2
+    } else {
+        1
+    }
+}
+
 fn try_parse_json_bytes(bytes: &[u8]) -> Option<Value> {
     if bytes.len() > MAX_IMPORT_PAYLOAD_BYTES {
         return None;
     }
     let text = std::str::from_utf8(bytes).ok()?;
     let clean = text.trim_start_matches('\u{feff}').trim();
-    if !clean.starts_with('{') {
-        return None;
-    }
     // Fast-path skip non-subscription JSON objects (e.g. multi-megabyte source bundles) before
     // building a full `serde_json::Value` AST.
     if !clean.contains("\"api_site\"") && !clean.contains("\"sites\"") {
         return None;
     }
-    let val: Value = serde_json::from_str(clean).ok()?;
+    if clean.starts_with('{') {
+        if let Ok(val) = serde_json::from_str::<Value>(clean) {
+            return is_subscription_json(&val).then_some(val);
+        }
+    }
+    // Lenient retry for TVBox configs with comments / trailing commas.
+    let normalized = normalize_lenient_json(clean);
+    let normalized = normalized.trim();
+    if !normalized.starts_with('{') {
+        return None;
+    }
+    let val: Value = serde_json::from_str(normalized).ok()?;
     is_subscription_json(&val).then_some(val)
 }
 
@@ -1864,20 +1967,29 @@ mod tests {
         let err = parse_subscription(&jar_only, &HashSet::new()).unwrap_err();
         assert_eq!(err, "error.subscriptionTvboxJarOnly");
 
-        let mixed = json!({
+        // Real-world TVBox configs often carry a `//` banner comment, block comments and
+        // trailing commas; URLs inside strings must survive comment stripping.
+        let mixed = r#"//以下全部来自网络，仅供学习使用
+        {
+            "spider": "https://cdn.example.com/spider.jar;md5;abc",
+            /* lives */ "lives": [
+                { "name": "直播", "url": "https://live.example.com/list.txt", "type": 0 },
+            ],
             "sites": [
                 { "key": "jar", "name": "JAR站", "type": 3, "api": "csp_Example" },
-                { "key": "cms", "name": "采集站", "type": 1, "api": "https://cms.example.com/api.php/provide/vod" }
-            ]
-        })
-        .to_string();
-        let preview = parse_subscription(&mixed, &HashSet::new())
+                { "key": "cms", "name": "采集站", "type": 1, "api": "https://cms.example.com/api.php/provide/vod" },
+                { "key": "xml", "name": "XML站", "type": 0, "api": "https://xml.example.com/api/xml.php" },
+            ],
+        }"#;
+        let preview = parse_subscription(mixed, &HashSet::new())
             .unwrap()
             .expect("detected tvbox_maccms");
         assert_eq!(preview.format, "tvbox_maccms");
-        assert_eq!(preview.items.len(), 1);
+        assert_eq!(preview.items.len(), 3);
         assert_eq!(preview.skipped_unsupported_count, 1);
-        assert_eq!(preview.items[0].origin, "https://cms.example.com");
+        assert!(preview.items.iter().any(|i| i.origin == "https://cms.example.com"));
+        assert!(preview.items.iter().any(|i| i.kind == "maccms-xml"));
+        assert!(preview.items.iter().any(|i| i.kind == "live-url"));
     }
 
     #[test]
