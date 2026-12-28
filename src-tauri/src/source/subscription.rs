@@ -13,7 +13,10 @@ use super::manifest::{
 use super::runtime::host_http_request;
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
 use base64::Engine;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use serde::{Deserialize, Serialize};
+use std::io::Write as _;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -542,7 +545,7 @@ pub(crate) fn parse_subscription(
         }
         if is_live_playlist_text(raw) {
             let id = format!("live.embedded.{}", sha256_short_hex(raw));
-            if let Ok(mut g)=embedded_playlists().lock() { g.insert(id.clone(), raw.to_string()); }
+            if let Ok(mut g)=embedded_playlists().lock() { g.clear(); g.insert(id.clone(), raw.to_string()); }
             let channels = raw.lines().filter(|l| l.contains(",http")).count();
             return Ok(Some(SubscriptionPreview{ format:"live_playlist".into(), total_count:1, skipped_http_count:0, skipped_unsupported_count:0,
               items: vec![SubscriptionSitePreview{ installed: installed_ids.contains(&id), id, key:"local".into(), name: format!("本地直播列表 ({channels} 频道)"), api:"local://live-playlist.txt".into(), origin:"https://local.invalid".into(), kind:"live-embedded".into() }] }));
@@ -913,11 +916,14 @@ pub(crate) async fn probe_subscription_site(id: String, api: &str, kind: &str) -
         let started = Instant::now();
         let url = if kind == "maccms-xml" { append_query(api, "ac=videolist&pg=1") } else { api.to_string() };
         let mut headers = HashMap::new(); headers.insert("Accept".into(), "*/*".into());
+        if kind == "live-url" { headers.insert("Range".into(), "bytes=0-262143".into()); }
         let resp = host_http_request("GET", &url, &headers, None, None, 1024*1024, 6).await;
         return match resp {
             Ok(r) => { let status=r.get("status").and_then(Value::as_u64).unwrap_or(0); let text=r.get("text").and_then(Value::as_str).unwrap_or("");
                 let ok = (200..300).contains(&status) && if kind=="maccms-xml" { text.contains("<video>") } else { is_live_playlist_text(text) || text.contains("#EXTM3U") };
                 SubscriptionProbeResult{ id, ok, ms: started.elapsed().as_millis() as u64, playable: ok, reason: if ok {None} else {Some(crate::i18n_err::key("source.invalidResponse"))} } }
+            Err(e) if kind == "live-url" && e.contains("SRC_PARSE_BODY_LIMIT") =>
+                SubscriptionProbeResult{ id, ok:true, ms: started.elapsed().as_millis() as u64, playable:true, reason: None },
             Err(e) => SubscriptionProbeResult{ id, ok:false, ms: started.elapsed().as_millis() as u64, playable:false, reason: Some(short_probe_error(&e,false)) }
         };
     }
@@ -1389,57 +1395,89 @@ module.exports={
 };
 "##;
 const LIVE_ADAPTER_BODY_JS: &str = r##"function cleanUrl(u){return String(u||"").trim().replace(/\$\([^)]*\)\s*$/,"").trim();}
-function parsePlaylist(text){
- const channels=[];let group="直播";
- const lines=String(text||"").split(/\r?\n/);
- if(/^\s*#EXTM3U/.test(text)&&text.indexOf("#EXTINF")>=0){
-   let pending=null;
-   for(const raw of lines){const line=raw.trim();
-     if(line.indexOf("#EXTINF")===0){const gm=/group-title="([^"]*)"/.exec(line);const name=line.slice(line.lastIndexOf(",")+1).trim();pending={name:name||"频道",group:gm?gm[1]:group,urls:[]};}
-     else if(line.indexOf("#EXTGRP:")===0){group=line.slice(8).trim()||group;}
-     else if(line&&line[0]!=="#"&&pending){pending.urls.push(cleanUrl(line));channels.push(pending);pending=null;}
-   }
-   return channels.filter(c=>c.urls.length);
- }
- for(const raw of lines){const line=raw.trim();if(!line)continue;
-   const gm=/^(.+?),\s*#genre#\s*$/.exec(line);if(gm){group=gm[1].trim();continue;}
-   const idx=line.indexOf(",");if(idx<0)continue;
-   const name=line.slice(0,idx).trim();const rest=line.slice(idx+1);
-   const urls=rest.split("#").map(cleanUrl).filter(u=>/^https?:\/\//i.test(u));
-   if(name&&urls.length)channels.push({name,group,urls});
- }
- return channels;
-}
-let cache=null;
-function loadChannels(){
- if(cache)return cache;
- let text=EMBEDDED_TEXT;
- if(!text){
-   if(/\.m3u8(\?|#|$)/i.test(LIVE_URL)){cache=[{name:"直播",group:"直播",urls:[LIVE_URL]}];return cache;}
-   const res=host.fetch({url:LIVE_URL,method:"GET",headers:{Accept:"text/plain,*/*"},timeoutMs:20000});
+let cacheText=null;let synthetic=false;let m3uMode=false;
+function loadText(){
+ if(cacheText!==null)return cacheText;
+ if(EMBEDDED_GZ){
+   const res=host.crypto.gunzip({b64:EMBEDDED_GZ,maxBytes:25165824,textOnly:true});
+   EMBEDDED_GZ=null;cacheText=String(res.text||"");
+ }else if(/\.m3u8(\?|#|$)/i.test(LIVE_URL)){synthetic=true;cacheText="";}
+ else{
+   const res=host.fetch({url:LIVE_URL,method:"GET",headers:{Accept:"text/plain,*/*"},timeoutMs:30000,maxResponseBytes:25165824});
    if(!res||!res.ok)throw new Error("HTTP "+(res?res.status:0));
-   text=String(res.text||"");
-   if(/^\s*#EXTM3U/.test(text)&&text.indexOf("#EXTINF")<0){cache=[{name:"直播",group:"直播",urls:[LIVE_URL]}];return cache;}
+   cacheText=String(res.text||"");
+   if(/^\s*#EXTM3U/.test(cacheText)&&cacheText.indexOf("#EXTINF")<0){synthetic=true;cacheText="";}
  }
- cache=parsePlaylist(text);
- // Prefer m3u8 lines first within each channel
- for(const c of cache){c.urls.sort((a,b)=>((/\.m3u8/i.test(b)?1:0)-(/\.m3u8/i.test(a)?1:0)));}
- return cache;
+ m3uMode=/^\s*#EXTM3U/.test(cacheText)&&cacheText.indexOf("#EXTINF")>=0;
+ return cacheText;
+}
+function makeUrls(rest){
+ const parts=String(rest||"").split("#");const urls=[];
+ for(const part of parts){const u=cleanUrl(part);if(!/^https?:\/\//i.test(u))continue;if(urls.indexOf(u)>=0)continue;urls.push(u);if(urls.length>=64)break;}
+ urls.sort((a,b)=>((/\.m3u8/i.test(b)?1:0)-(/\.m3u8/i.test(a)?1:0)));
+ return urls;
+}
+// Stream-scan channels one at a time; never materializes the full channel list,
+// so a 10MB+ playlist only retains the raw text, not tens of thousands of objects.
+function scan(cb){
+ const text=loadText();
+ if(synthetic){cb({name:"直播",group:"直播",urls:[LIVE_URL]},0);return;}
+ let group="直播";let pending=null;let idx=0;let pos=0;const len=text.length;
+ while(pos<=len){
+   let nl=text.indexOf("\n",pos);if(nl<0)nl=len;
+   const linePos=pos;const line=text.slice(pos,nl).trim();pos=nl+1;
+   if(line){
+     if(m3uMode){
+       if(line.indexOf("#EXTINF")===0){const gm=/group-title="([^"]*)"/.exec(line);const name=line.slice(line.lastIndexOf(",")+1).trim();pending={name:name||"频道",group:gm&&gm[1]?gm[1]:group};}
+       else if(line.indexOf("#EXTGRP:")===0){group=line.slice(8).trim()||group;}
+       else if(line[0]!=="#"&&pending){const urls=makeUrls(line);if(urls.length){if(cb({name:pending.name,group:pending.group,urls:urls},idx++,linePos)===false)return;}pending=null;}
+     }else{
+       const gm=/^(.+?),\s*#genre#\s*$/.exec(line);
+       if(gm){group=gm[1].trim()||group;}
+       else{const ci=line.indexOf(",");if(ci>0){const name=line.slice(0,ci).trim();const urls=makeUrls(line.slice(ci+1));if(name&&urls.length){if(cb({name:name,group:group,urls:urls},idx++,linePos)===false)return;}}}
+     }
+   }
+   if(nl>=len)break;
+ }
 }
 function card(c,i){return{id:i+1,title:c.name,cover:"",description:c.group,tags:[c.group],score:0,episode_count:c.urls.length,total_episodes:c.urls.length,duration:"直播",hot:0,like_count:0,collect_count:0,comment_count:0,is_finished:false,is_original:0,created_at:""};}
-function paged(list,page,size){const total=list.length;const pages=Math.max(1,Math.ceil(total/size));const start=(page-1)*size;
- return{items:list.slice(start,start+size).map(x=>card(x.c,x.i)),pagination:{page,pages,size,total}};}
-function indexed(){return loadChannels().map((c,i)=>({c,i}));}
+let index=null;
+function ensureIndex(){
+ if(index)return index;
+ const pos=[];const names=[];const groups=[];const counts=[];
+ scan((c,i,p)=>{pos.push(p||0);names.push(c.name);groups.push(c.group);counts.push(c.urls.length);});
+ index={pos:pos,names:names,groups:groups,counts:counts,total:names.length};
+ return index;
+}
+function cardAt(ix,i){return{id:i+1,title:ix.names[i],cover:"",description:ix.groups[i],tags:[ix.groups[i]],score:0,episode_count:ix.counts[i],total_episodes:ix.counts[i],duration:"直播",hot:0,like_count:0,collect_count:0,comment_count:0,is_finished:false,is_original:0,created_at:""};}
+function collect(filter,page,size){
+ page=Math.max(1,Number(page)||1);size=Math.max(1,Number(size)||20);
+ const ix=ensureIndex();const start=(page-1)*size;const items=[];let total=0;
+ for(let i=0;i<ix.total;i++){
+   if(filter&&!filter(ix.names[i],ix.groups[i]))continue;
+   const n=total++;if(n>=start&&items.length<size)items.push(cardAt(ix,i));
+ }
+ return{items:items,pagination:{page:page,pages:Math.max(1,Math.ceil(total/size)),size:size,total:total}};
+}
+function findChannel(id){
+ const want=Number(id)-1;const ix=ensureIndex();
+ if(want<0||want>=ix.total)return null;
+ if(synthetic)return{name:ix.names[want],group:ix.groups[want],urls:[LIVE_URL]};
+ const text=loadText();let nl=text.indexOf("\n",ix.pos[want]);if(nl<0)nl=text.length;
+ const line=text.slice(ix.pos[want],nl).trim();
+ const urls=m3uMode?makeUrls(line):makeUrls(line.slice(line.indexOf(",")+1));
+ return{name:ix.names[want],group:ix.groups[want],urls:urls};
+}
 module.exports={
  init(){return{ok:true,protocol:"live-playlist"};},
- home({page=1,size=20}={}){return paged(indexed(),page,size);},
- category({cate="",page=1,size=20}={}){const list=indexed().filter(x=>!cate||x.c.group===cate);return paged(list.length?list:indexed(),page,size);},
- topics(){const seen={};const items=[];for(const c of loadChannels()){if(!seen[c.group]){seen[c.group]=1;items.push({id:items.length+1,title:c.group,slug:c.group,cover:""});}}return{items};},
- topic({slug="",page=1,size=20}={}){const videos=paged(indexed().filter(x=>x.c.group===slug),page,size);return{topic:{id:0,title:String(slug),slug:String(slug),cover:""},videos};},
- search({q="",page=1,size=20}={}){const kw=String(q||"").trim().toLowerCase();const list=kw?indexed().filter(x=>x.c.name.toLowerCase().indexOf(kw)>=0||x.c.group.toLowerCase().indexOf(kw)>=0):[];const p=paged(list,page,size);return{items:p.items,pagination:p.pagination,keyword:q};},
- detail({id}){const i=Number(id)-1;const c=loadChannels()[i];if(!c)throw new Error("error.maccmsVideoNotFound");
+ home({page=1,size=20}={}){return collect(null,page,size);},
+ category({cate="",page=1,size=20}={}){const r=collect((n,g)=>!cate||g===cate,page,size);return r.pagination.total?r:collect(null,page,size);},
+ topics(){const ix=ensureIndex();const seen={};const items=[];for(let i=0;i<ix.total&&items.length<1000;i++){const g=ix.groups[i];if(!seen[g]){seen[g]=1;items.push({id:items.length+1,title:g,slug:g,cover:""});}}return{items:items};},
+ topic({slug="",page=1,size=20}={}){const videos=collect((n,g)=>g===slug,page,size);return{topic:{id:0,title:String(slug),slug:String(slug),cover:""},videos:videos};},
+ search({q="",page=1,size=20}={}){const kw=String(q||"").trim().toLowerCase();if(!kw)return{items:[],pagination:{page:1,pages:1,size:size,total:0},keyword:""};const r=collect((n,g)=>n.toLowerCase().indexOf(kw)>=0||g.toLowerCase().indexOf(kw)>=0,page,size);return{items:r.items,pagination:r.pagination,keyword:q};},
+ detail({id}){const i=Number(id)-1;const c=findChannel(id);if(!c)throw new Error("error.maccmsVideoNotFound");
   return Object.assign({},card(c,i),{duration:0,episodes:c.urls.map((u,j)=>({ep_num:j+1,title:"线路"+(j+1),duration:0,status:1})),counts:{like:0,collect:0,comment:0,hot:0},author:{id:0,name:host.info.name},video_url:c.urls[0]});},
- playback({id,ep=1}){const i=Number(id)-1;const c=loadChannels()[i];if(!c)throw new Error("error.maccmsPlayUrlNotFound");const epNum=Math.max(1,Number(ep)||1);const url=c.urls[epNum-1]||c.urls[0];
+ playback({id,ep=1}){const c=findChannel(id);if(!c)throw new Error("error.maccmsPlayUrlNotFound");const epNum=Math.max(1,Number(ep)||1);const url=c.urls[epNum-1]||c.urls[0];
   return{id:String(id),ep:epNum,duration:0,title:c.name,video_url:url};}
 };
 "##;
@@ -1454,6 +1492,144 @@ pub(crate) fn render_maccms_adapter_code(api_url: &str, origin: &str) -> Result<
 }
 
 
+
+/// Stream-normalize a live playlist (txt genre format or m3u) into compact txt:
+/// strips non-http(s) lines, dedupes URLs per channel and identical channel
+/// lines, sorts m3u8 first. Line-by-line, retains only the output + line hashes.
+fn normalize_live_playlist(raw: &str) -> String {
+    fn clean_url(u: &str) -> &str {
+        let t = u.trim();
+        if t.ends_with(')') {
+            if let Some(i) = t.rfind("$(") {
+                return t[..i].trim();
+            }
+        }
+        t
+    }
+    fn push_channel(
+        out: &mut String,
+        seen: &mut HashSet<u128>,
+        last_group: &mut String,
+        group: &str,
+        name: &str,
+        rest: &str,
+    ) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        let mut urls: Vec<&str> = Vec::new();
+        for part in rest.split('#') {
+            let u = clean_url(part);
+            let lower = u.get(..8).unwrap_or("").to_ascii_lowercase();
+            if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+                continue;
+            }
+            if urls.contains(&u) {
+                continue;
+            }
+            urls.push(u);
+            if urls.len() >= 64 {
+                break;
+            }
+        }
+        if urls.is_empty() {
+            return;
+        }
+        urls.sort_by_key(|u| if u.to_ascii_lowercase().contains(".m3u8") { 0 } else { 1 });
+        let group = group.trim().replace(',', " ");
+        let group = if group.is_empty() { "直播".to_string() } else { group };
+        let mut line = String::with_capacity(name.len() + rest.len() + 2);
+        line.push_str(name);
+        line.push(',');
+        line.push_str(&urls.join("#"));
+        let digest = ring::digest::digest(&ring::digest::SHA256, line.as_bytes());
+        let mut key = [0u8; 16];
+        key.copy_from_slice(&digest.as_ref()[..16]);
+        // Identical channel under a different group is a different listing.
+        let gdigest = ring::digest::digest(&ring::digest::SHA256, group.as_bytes());
+        for (k, g) in key.iter_mut().zip(gdigest.as_ref()) {
+            *k ^= g;
+        }
+        if !seen.insert(u128::from_le_bytes(key)) {
+            return;
+        }
+        if *last_group != group {
+            out.push_str(&group);
+            out.push_str(",#genre#\n");
+            *last_group = group;
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+
+    let text = raw.trim_start_matches('\u{feff}');
+    let m3u_mode = text.trim_start().starts_with("#EXTM3U") && text.contains("#EXTINF");
+    let mut out = String::with_capacity(text.len().min(1024 * 1024));
+    let mut seen: HashSet<u128> = HashSet::new();
+    let mut group = "直播".to_string();
+    let mut last_group = String::new();
+    let mut pending: Option<(String, String)> = None;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if m3u_mode {
+            if let Some(rest) = line.strip_prefix("#EXTINF") {
+                let name = rest
+                    .rsplit(',')
+                    .next()
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or("频道")
+                    .to_string();
+                let grp = rest
+                    .split("group-title=\"")
+                    .nth(1)
+                    .and_then(|t| t.split('"').next())
+                    .map(str::trim)
+                    .filter(|g| !g.is_empty())
+                    .unwrap_or(&group)
+                    .to_string();
+                pending = Some((name, grp));
+            } else if let Some(g) = line.strip_prefix("#EXTGRP:") {
+                let g = g.trim();
+                if !g.is_empty() {
+                    group = g.to_string();
+                }
+            } else if !line.starts_with('#') {
+                if let Some((name, grp)) = pending.take() {
+                    push_channel(&mut out, &mut seen, &mut last_group, &grp, &name, line);
+                }
+            }
+        } else if let Some(g) = line
+            .strip_suffix(",#genre#")
+            .or_else(|| line.strip_suffix(", #genre#"))
+        {
+            let g = g.trim();
+            if !g.is_empty() {
+                group = g.to_string();
+            }
+        } else if let Some((name, rest)) = line.split_once(',') {
+            push_channel(&mut out, &mut seen, &mut last_group, &group, name, rest);
+        }
+    }
+    out
+}
+
+/// gzip + base64 a normalized playlist for embedding in the adapter code.
+/// A 10 MB txt compresses to roughly 2.4 MB of base64, well under the code cap.
+fn compress_embedded_playlist(normalized: &str) -> Result<String, String> {
+    let mut enc = GzEncoder::new(Vec::new(), Compression::new(9));
+    enc.write_all(normalized.as_bytes())
+        .map_err(|e| crate::i18n_err::fmt1("error.sourceCompressFailed", e))?;
+    let gz = enc
+        .finish()
+        .map_err(|e| crate::i18n_err::fmt1("error.sourceCompressFailed", e))?;
+    Ok(B64_STD.encode(gz))
+}
+
 fn build_live_package(site: &SubscriptionSiteInput, url: &str, embedded: Option<&str>) -> Result<SourcePackage, String> {
     let (origin, host) = if url.is_empty() { ("https://local.invalid".to_string(), "local".to_string()) }
         else { let parsed = crate::network_policy::parse_target(url)?; (parsed.origin().ascii_serialization(), parsed.host_str().unwrap_or("live").to_string()) };
@@ -1464,14 +1640,29 @@ fn build_live_package(site: &SubscriptionSiteInput, url: &str, embedded: Option<
     };
     let name = sanitize_label(&site.name, &host, 80);
     let url_lit = serde_json::to_string(url).unwrap_or_default();
-    let emb_lit = serde_json::to_string(embedded.unwrap_or("")).unwrap_or_default();
-    let code = format!("const LIVE_URL = {url_lit};\nconst EMBEDDED_TEXT = {emb_lit};\n{LIVE_ADAPTER_BODY_JS}");
-    // Catalog channels from embedded groups
-    let catalog = embedded.and_then(|text| {
-        let mut seen = HashSet::new(); let mut channels = Vec::new();
-        for line in text.lines() { if let Some(g) = line.trim().strip_suffix(",#genre#") { let g=g.trim(); if !g.is_empty() && seen.insert(g.to_string()) { channels.push(CatalogChannel{ id:g.to_string(), label:g.to_string(), kind:Some("video".into()), icon:None, sorts:vec![], preview:None }); } } }
-        if channels.is_empty() { None } else { Some(SourceCatalogConfig{ channels, ..Default::default() }) }
-    });
+    let (emb_gz, catalog) = match embedded {
+        Some(text) => {
+            let normalized = normalize_live_playlist(text);
+            if normalized.is_empty() {
+                return Err(crate::i18n_err::key("error.subscriptionNoMaccmsSites"));
+            }
+            let mut seen = HashSet::new();
+            let mut channels = Vec::new();
+            for line in normalized.lines() {
+                if let Some(g) = line.strip_suffix(",#genre#") {
+                    let g = g.trim();
+                    if !g.is_empty() && seen.insert(g.to_string()) {
+                        channels.push(CatalogChannel{ id:g.to_string(), label:g.to_string(), kind:Some("video".into()), icon:None, sorts:vec![], preview:None });
+                    }
+                }
+            }
+            let catalog = if channels.is_empty() { None } else { Some(SourceCatalogConfig{ channels, ..Default::default() }) };
+            (compress_embedded_playlist(&normalized)?, catalog)
+        }
+        None => (String::new(), None),
+    };
+    let emb_lit = serde_json::to_string(&emb_gz).unwrap_or_default();
+    let code = format!("const LIVE_URL = {url_lit};\nlet EMBEDDED_GZ = {emb_lit};\n{LIVE_ADAPTER_BODY_JS}");
     let pkg = SourcePackage {
         schema_version: CURRENT_SCHEMA_VERSION,
         manifest: SourceManifest {
@@ -1497,7 +1688,7 @@ pub(crate) fn build_maccms_package(
 ) -> Result<SourcePackage, String> {
     let kind = site.kind.as_deref().unwrap_or("maccms-json");
     if kind == "live-embedded" {
-        let text = site.id.as_deref().and_then(|id| embedded_playlists().lock().ok().and_then(|g| g.get(id).cloned()))
+        let text = site.id.as_deref().and_then(|id| embedded_playlists().lock().ok().and_then(|mut g| g.remove(id)))
             .ok_or_else(|| crate::i18n_err::key("error.subscriptionNoMaccmsSites"))?;
         return build_live_package(site, "", Some(&text));
     }
@@ -1798,6 +1989,70 @@ mod tests {
             .await
             .expect("playback resolves episode 2");
         assert_eq!(play_res["video_url"], json!("https://cdn.example.com/ep2.m3u8"));
+    }
+
+    #[tokio::test]
+    async fn large_embedded_playlist_compresses_and_scans_in_quickjs() {
+        // ~10 MB txt like the reported file: many channels, duplicate lines,
+        // non-http entries that must be stripped during normalization.
+        let mut raw = String::with_capacity(11 * 1024 * 1024);
+        raw.push_str("央视,#genre#\n");
+        for i in 0..30_000usize {
+            raw.push_str(&format!(
+                "频道{i},http://cdn{i}.example.com/live/{i}/index.m3u8#http://cdn{i}.example.com/live/{i}/index.m3u8#rtp://239.0.0.1:8008#https://backup.example.com/{i}.m3u8\n"
+            ));
+        }
+        raw.push_str("频道0,http://cdn0.example.com/live/0/index.m3u8#https://backup.example.com/0.m3u8\n");
+        assert!(raw.len() > 2 * 1024 * 1024, "raw {} must exceed old 2MB cap", raw.len());
+
+        let normalized = normalize_live_playlist(&raw);
+        assert!(!normalized.contains("rtp://"));
+        assert_eq!(normalized.matches("频道0,").count(), 1, "duplicate channel deduped");
+
+        let site = SubscriptionSiteInput {
+            id: Some("live.embedded.test".into()),
+            name: "本地直播列表".into(),
+            api: "local://live-playlist.txt".into(),
+            kind: Some("live-embedded".into()),
+        };
+        let pkg = build_live_package(&site, "", Some(&raw)).expect("large playlist builds");
+        assert!(
+            pkg.code.len() < raw.len() / 2,
+            "compressed code {} vs raw {}",
+            pkg.code.len(),
+            raw.len()
+        );
+        validate_package(&pkg).expect("within raised code cap");
+
+        let store = Arc::new(SourceStore::new());
+        let home = invoke_source(store.clone(), pkg.clone(), "home", json!({"page": 2, "size": 5}), Some(12))
+            .await
+            .expect("home scans");
+        assert_eq!(home["pagination"]["total"], json!(30_000));
+        assert_eq!(home["items"][0]["title"], json!("频道5"));
+        assert_eq!(home["items"][0]["episode_count"], json!(2));
+
+        let search = invoke_source(store.clone(), pkg.clone(), "search", json!({"q": "频道29999", "page": 1, "size": 5}), Some(12))
+            .await
+            .expect("search scans");
+        assert_eq!(search["pagination"]["total"], json!(1));
+
+        let play = invoke_source(store, pkg, "playback", json!({"id": 30_000, "ep": 2}), Some(12))
+            .await
+            .expect("playback scans");
+        assert_eq!(play["video_url"], json!("https://backup.example.com/29999.m3u8"));
+    }
+
+    #[test]
+    fn live_url_adapter_requests_large_response_budget() {
+        let site = SubscriptionSiteInput {
+            id: None,
+            name: "live.txt".into(),
+            api: "https://example.com/live.txt".into(),
+            kind: Some("live-url".into()),
+        };
+        let pkg = build_maccms_package(&site, None).expect("live url package");
+        assert!(pkg.code.contains("maxResponseBytes:25165824"));
     }
 
     #[test]

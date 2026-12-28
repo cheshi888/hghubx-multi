@@ -39,6 +39,7 @@ const MAX_STACK_BYTES: usize = 512 * 1024;
 const DEFAULT_TIMEOUT_SECS: u64 = 12;
 const MAX_REQUEST_BODY_BYTES: usize = 256 * 1024;
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RESPONSE_BYTES_CAP: usize = 24 * 1024 * 1024;
 const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HTML_RESULTS: usize = 5_000;
 const MAX_CACHED_HTML_DOCS: usize = 4;
@@ -1480,6 +1481,7 @@ async fn execute_http_with_clearance(
         .is_some_and(|u| !cookie_origins.is_empty() && origin_allowed(u, &cookie_origins))
         && !is_publish_only_url(&parsed.url, &publish_origins, &cookie_origins);
     let browser_fallback_eligible = cookies_eligible
+        && parsed.max_response_bytes <= MAX_RESPONSE_BYTES
         && parsed.method.trim().eq_ignore_ascii_case("GET")
         && !parsed.as_base64
         && parsed.follow_redirects
@@ -1568,7 +1570,7 @@ async fn execute_http_with_clearance(
         prepared.cookies,
         parsed.follow_redirects,
         MAX_REQUEST_BODY_BYTES,
-        MAX_RESPONSE_BYTES,
+        parsed.max_response_bytes,
         req_timeout_secs,
         parsed.as_base64,
     );
@@ -1925,6 +1927,7 @@ struct ParsedFetchRequest {
     follow_redirects: bool,
     headers: HashMap<String, String>,
     request_cookies: BTreeMap<String, String>,
+    max_response_bytes: usize,
 }
 
 fn parse_fetch_request_js<'js>(
@@ -1938,6 +1941,7 @@ fn parse_fetch_request_js<'js>(
     let mut follow_redirects = true;
     let mut headers = HashMap::new();
     let mut cookies_val: Option<Value> = None;
+    let mut max_response_bytes = MAX_RESPONSE_BYTES;
 
     if let Some(obj) = as_plain_js_object(req) {
         if let Some(u) = read_opt_js_string(obj, "url")? {
@@ -1973,6 +1977,9 @@ fn parse_fetch_request_js<'js>(
         };
         if let Some(ms) = read_opt_js_u64(obj, "timeoutMs")? {
             timeout_ms = ms;
+        }
+        if let Some(n) = read_opt_js_u64(obj, "maxResponseBytes")? {
+            max_response_bytes = (n as usize).clamp(1024, MAX_RESPONSE_BYTES_CAP);
         }
         let resp_type_val: rquickjs::Value<'js> = obj.get("responseType")?;
         as_base64 = match parse_fetch_response_type_js(&resp_type_val) {
@@ -2026,6 +2033,7 @@ fn parse_fetch_request_js<'js>(
         follow_redirects,
         headers,
         request_cookies,
+        max_response_bytes,
     }))
 }
 

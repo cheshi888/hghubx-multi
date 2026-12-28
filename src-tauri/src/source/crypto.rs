@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) const MAX_EPHEMERAL_KEYS: usize = 16;
 pub(super) const MAX_CRYPTO_INPUT_BYTES: usize = 4 * 1024 * 1024;
-pub(super) const MAX_DECOMPRESS_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_DECOMPRESS_BYTES: usize = 24 * 1024 * 1024;
 pub(super) const MAX_PBKDF2_ITERATIONS: u32 = 250_000;
 pub(super) const MAX_PBKDF2_KEY_LEN: usize = 256;
 pub(super) const MAX_KDF_INPUT_BYTES: usize = 64 * 1024;
@@ -1869,8 +1869,11 @@ where
                 Ok(v) => v,
                 Err(e) => return Ok(Err(e)),
             };
+            let text_only = req.get_val("textOnly")?.as_bool().unwrap_or(false);
             let obj = Object::new(ctx.clone())?;
-            obj.set("b64", B64_STD.encode(&plain))?;
+            if !text_only {
+                obj.set("b64", B64_STD.encode(&plain))?;
+            }
             obj.set("text", String::from_utf8_lossy(&plain).as_ref())?;
             Ok(Ok(obj.into_value()))
         }
