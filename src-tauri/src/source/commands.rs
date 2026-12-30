@@ -13,8 +13,9 @@ use super::runtime::{
 use super::share_link::emit_transfer_progress;
 use super::store::{CatalogSourceRecord, InstalledSourceSummary, SourceStateSnapshot};
 use super::subscription::{
-    build_cleaned_live_package, build_maccms_package, extract_live_playlist_from_code,
-    fetch_live_playlist_text, merge_live_playlists, parse_subscription, probe_filter_live_playlist,
+    build_cleaned_live_package, build_hpp_package, build_maccms_package,
+    extract_live_playlist_from_code, fetch_live_playlist_text, merge_live_playlists,
+    parse_subscription, parse_subscription_with_base, probe_filter_live_playlist,
     probe_maccms_channels, probe_subscription_site, put_embedded_playlist,
     take_embedded_playlist, LiveCodePlaylist, LiveProbeStats, SubscriptionPreview,
     SubscriptionProbeResult, SubscriptionSiteInput, MAX_SUBSCRIPTION_ITEMS,
@@ -218,13 +219,22 @@ async fn resolve_raw_input_with_progress(
     input: &str,
     app: Option<&tauri::AppHandle>,
 ) -> Result<String, String> {
+    Ok(resolve_raw_input_with_base(input, app).await?.0)
+}
+
+/// Like `resolve_raw_input_with_progress`, but also returns the final fetched
+/// URL so relative subscription entries (HPP plugin lists) can resolve.
+async fn resolve_raw_input_with_base(
+    input: &str,
+    app: Option<&tauri::AppHandle>,
+) -> Result<(String, Option<String>), String> {
     let trimmed = input.trim();
     if let Some(inner) = parse_deep_link_target(trimmed) {
         if !inner.starts_with("http://")
             && !inner.starts_with("https://")
             && expand_import_urls(&inner).is_none()
         {
-            return Ok(inner);
+            return Ok((inner, None));
         }
     }
     {
@@ -232,7 +242,7 @@ async fn resolve_raw_input_with_progress(
         let path_part = lower.split(['?', '#']).next().unwrap_or("");
         if (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
             && (path_part.ends_with(".txt") || path_part.ends_with(".m3u") || path_part.ends_with(".m3u8")) {
-            return Ok(trimmed.to_string());
+            return Ok((trimmed.to_string(), Some(trimmed.to_string())));
         }
     }
     if let Some(urls) = expand_import_urls(trimmed) {
@@ -272,7 +282,8 @@ async fn resolve_raw_input_with_progress(
                         if looks_html {
                             return Err("SOURCE_IMPORT_HTML_PAGE".into());
                         }
-                        return Ok(text.to_string());
+                        let final_url = resp.get("url").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| url.clone());
+                        return Ok((text.to_string(), Some(final_url)));
                     }
                     last_err = format!("SOURCE_IMPORT_HTTP:{status}");
                 }
@@ -281,7 +292,7 @@ async fn resolve_raw_input_with_progress(
         }
         return Err(last_err);
     }
-    Ok(trimmed.to_string())
+    Ok((trimmed.to_string(), None))
 }
 
 async fn resolve_raw_input(input: &str) -> Result<String, String> {
@@ -699,6 +710,15 @@ async fn resolve_import_raw(
     raw: Arc<String>,
     activate: bool,
 ) -> Result<SourceResolveResult, String> {
+    resolve_import_raw_with_base(app, raw, activate, None).await
+}
+
+async fn resolve_import_raw_with_base(
+    app: &tauri::AppHandle,
+    raw: Arc<String>,
+    activate: bool,
+    base_url: Option<String>,
+) -> Result<SourceResolveResult, String> {
     emit_transfer_progress(app, "import", "parsing", 0, 0, None);
     let installed_ids: HashSet<String> = store_arc()
         .snapshot()
@@ -708,7 +728,7 @@ async fn resolve_import_raw(
         .collect();
     let parsed = tokio::task::spawn_blocking(move || -> Result<ParsedImportPayload, String> {
         let text = raw.as_str();
-        if let Some(preview) = parse_subscription(text, &installed_ids)? {
+        if let Some(preview) = parse_subscription_with_base(text, &installed_ids, base_url.as_deref())? {
             return Ok(ParsedImportPayload::Subscription(Box::new(preview)));
         }
         if let Some(bundle) = decode_share_bundle_entry(text)? {
@@ -759,8 +779,8 @@ pub async fn source_resolve_import(
     input: String,
     activate: Option<bool>,
 ) -> Result<SourceResolveResult, String> {
-    let raw = resolve_raw_input_with_progress(&input, Some(&app)).await?;
-    resolve_import_raw(&app, Arc::new(raw), activate.unwrap_or(false)).await
+    let (raw, base_url) = resolve_raw_input_with_base(&input, Some(&app)).await?;
+    resolve_import_raw_with_base(&app, Arc::new(raw), activate.unwrap_or(false), base_url).await
 }
 
 #[tauri::command]
@@ -769,7 +789,8 @@ pub async fn source_preview_import(
     input: String,
 ) -> Result<SourceImportPreview, String> {
     let source_host = extract_source_host(&input);
-    let raw = Arc::new(resolve_raw_input_with_progress(&input, Some(&app)).await?);
+    let (raw_text, base_url) = resolve_raw_input_with_base(&input, Some(&app)).await?;
+    let raw = Arc::new(raw_text);
     emit_transfer_progress(&app, "import", "parsing", 0, 0, None);
     let installed_ids: HashSet<String> = store_arc()
         .snapshot()
@@ -779,7 +800,7 @@ pub async fn source_preview_import(
         .collect();
     let parsed = tokio::task::spawn_blocking(move || -> Result<ParsedImportPayload, String> {
         let text = raw.as_str();
-        if let Some(preview) = parse_subscription(text, &installed_ids)? {
+        if let Some(preview) = parse_subscription_with_base(text, &installed_ids, base_url.as_deref())? {
             return Ok(ParsedImportPayload::Subscription(Box::new(preview)));
         }
         if let Some(bundle) = decode_share_bundle_entry(text)? {
@@ -1231,6 +1252,25 @@ pub async fn source_import_subscription(
         let permit_sem = Arc::clone(&sem);
         join_set.spawn(async move {
             let _permit = permit_sem.acquire_owned().await.ok();
+            // HPP plugin entries carry the plugin JS URL in `api`; fetch the
+            // single-file source now so package building stays synchronous.
+            let hpp_code = if site.kind.as_deref() == Some("hpp-plugin") {
+                let mut headers = HashMap::new();
+                headers.insert("Accept".into(), "*/*".into());
+                match host_http_request("GET", site.api.trim(), &headers, None, None, 2 * 1024 * 1024, 15).await {
+                    Ok(resp) => {
+                        let status = resp.get("status").and_then(Value::as_u64).unwrap_or(0);
+                        if (200..300).contains(&status) {
+                            resp.get("text").and_then(Value::as_str).map(str::to_string)
+                        } else {
+                            None
+                        }
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
             let catalog = match crate::network_policy::parse_target(site.api.trim()) {
                 Ok(parsed) if parsed.scheme() == "https" && site.kind.as_deref().unwrap_or("maccms-json") == "maccms-json" => {
                     let origin = parsed.origin().ascii_serialization();
@@ -1238,7 +1278,7 @@ pub async fn source_import_subscription(
                 }
                 _ => None,
             };
-            (idx, site, catalog)
+            (idx, site, catalog, hpp_code)
         });
     }
 
@@ -1270,8 +1310,16 @@ pub async fn source_import_subscription(
             let mut ready = Vec::with_capacity(probed.len());
             let mut ready_sites: Vec<(String, String)> = Vec::with_capacity(probed.len());
 
-            for (_, site, catalog) in probed {
-                let pkg = match build_maccms_package(&site, catalog) {
+            for (_, site, catalog, hpp_code) in probed {
+                let built = if site.kind.as_deref() == Some("hpp-plugin") {
+                    match hpp_code.as_deref() {
+                        Some(code) => build_hpp_package(&site, code),
+                        None => Err(crate::i18n_err::key("error.sourceFetchRemoteFailed")),
+                    }
+                } else {
+                    build_maccms_package(&site, catalog)
+                };
+                let pkg = match built {
                     Ok(p) => Arc::new(p),
                     Err(error) => {
                         failed.push(SubscriptionImportFailure {

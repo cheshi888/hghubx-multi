@@ -7,7 +7,7 @@
 use super::manifest::{
     is_safe_id, validate_package, CatalogCapabilities, CatalogChannel, DetailCapabilities,
     PlaybackCapabilities, SourceCapabilities, SourceCatalogConfig, SourceManifest, SourceNetwork,
-    SourcePackage, SourceRuntime, CURRENT_SCHEMA_VERSION, MAX_IMPORT_PAYLOAD_BYTES,
+    SourcePackage, SourceRuntime, CURRENT_SCHEMA_VERSION, MAX_IMPORT_PAYLOAD_BYTES, MAX_ORIGINS,
     SUPPORTED_API_VERSION,
 };
 use super::runtime::host_http_request;
@@ -638,6 +638,17 @@ pub(crate) fn parse_subscription(
     raw: &str,
     installed_ids: &HashSet<String>,
 ) -> Result<Option<SubscriptionPreview>, String> {
+    parse_subscription_with_base(raw, installed_ids, None)
+}
+
+/// Like `parse_subscription`, but `base_url` is the final URL the payload was
+/// fetched from, used to resolve relative entries (HPP plugin lists declare
+/// `plugins/<id>.js` relative to the manifest URL).
+pub(crate) fn parse_subscription_with_base(
+    raw: &str,
+    installed_ids: &HashSet<String>,
+    base_url: Option<&str>,
+) -> Result<Option<SubscriptionPreview>, String> {
     // Direct live playlist URL (.txt/.m3u/.m3u8) or playlist file content.
     {
         let t = raw.trim();
@@ -661,6 +672,33 @@ pub(crate) fn parse_subscription(
             return Ok(Some(SubscriptionPreview{ format:"live_playlist".into(), total_count:1, skipped_http_count:0, skipped_unsupported_count:0,
               items: vec![SubscriptionSitePreview{ installed: installed_ids.contains(&id), id, key:"local".into(), name: format!("本地直播列表 ({channels} 频道)"), api:"local://live-playlist.txt".into(), origin:"https://local.invalid".into(), kind:"live-embedded".into() }] }));
         }
+    }
+    // Single HPP plugin file pasted by URL: preview it as a one-item list.
+    if is_hpp_plugin_code(raw) {
+        if let Some(base) = base_url.filter(|u| u.starts_with("https://")) {
+            if let Ok(parsed) = crate::network_policy::parse_target(base) {
+                let meta = parse_hpp_meta(raw);
+                let key = meta.id.clone().unwrap_or_else(|| "plugin".into());
+                let id = hpp_source_id(&key);
+                let name = meta.name.clone().unwrap_or_else(|| key.clone());
+                return Ok(Some(SubscriptionPreview {
+                    format: "hpp_plugins".into(),
+                    total_count: 1,
+                    skipped_http_count: 0,
+                    skipped_unsupported_count: 0,
+                    items: vec![SubscriptionSitePreview {
+                        installed: installed_ids.contains(&id),
+                        id,
+                        key: sanitize_label(&key, "plugin", 64),
+                        name: sanitize_label(&name, "plugin", 80),
+                        api: base.to_string(),
+                        origin: parsed.origin().ascii_serialization(),
+                        kind: "hpp-plugin".into(),
+                    }],
+                }));
+            }
+        }
+        return Ok(None);
     }
     let Some(val) = decode_subscription_json(raw) else {
         return Ok(None);
@@ -741,6 +779,37 @@ pub(crate) fn parse_subscription(
                 raw_entries.push((name.clone(), name, url, "live-url".to_string()));
             }
         }
+    } else if let Some(plugins) = obj.get("plugins").and_then(Value::as_array) {
+        // HPP 1.0 plugin list (HGhub manifest): { name, description, plugins:
+        // [{ id, name, version, url, description }] } with urls relative to
+        // the manifest URL. Each entry is a single-file JS source.
+        format = "hpp_plugins".into();
+        let base = base_url.and_then(|u| Url::parse(u).ok());
+        for entry in plugins {
+            let Some(item) = entry.as_object() else {
+                skipped_unsupported += 1;
+                continue;
+            };
+            let key = item.get("id").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            let name = item.get("name").and_then(Value::as_str).unwrap_or(&key).trim().to_string();
+            let rel = item.get("url").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            if key.is_empty() || rel.is_empty() {
+                skipped_unsupported += 1;
+                continue;
+            }
+            let resolved = if rel.starts_with("https://") {
+                Some(rel.clone())
+            } else if let Some(base) = &base {
+                base.join(&rel).ok().map(|u| u.to_string()).filter(|u| u.starts_with("https://"))
+            } else {
+                None
+            };
+            let Some(api) = resolved else {
+                skipped_unsupported += 1;
+                continue;
+            };
+            raw_entries.push((key, name, api, "hpp-plugin".to_string()));
+        }
     } else {
         return Ok(None);
     }
@@ -772,7 +841,12 @@ pub(crate) fn parse_subscription(
         }
         let host = parsed.host_str().unwrap_or("source");
         let origin = parsed.origin().ascii_serialization();
-        let mut id = make_source_id(host, &canonical, &mut used_ids);
+        let mut id = if kind == "hpp-plugin" {
+            let candidate = hpp_source_id(&key);
+            if used_ids.insert(candidate.clone()) { candidate } else { make_source_id(host, &canonical, &mut used_ids) }
+        } else {
+            make_source_id(host, &canonical, &mut used_ids)
+        };
         if kind.starts_with("live") { id = id.replace("maccms.", "live."); }
         let safe_name = sanitize_label(&name, host, 80);
         items.push(SubscriptionSitePreview {
@@ -1022,6 +1096,21 @@ pub(crate) async fn probe_subscription_site(id: String, api: &str, kind: &str) -
     if kind == "live-embedded" {
         let ok = embedded_playlists().lock().map(|g| g.contains_key(&id)).unwrap_or(false);
         return SubscriptionProbeResult{ id, ok, ms:0, playable:ok, reason: if ok {None} else {Some(crate::i18n_err::key("source.invalidResponse"))} };
+    }
+    if kind == "hpp-plugin" {
+        let started = Instant::now();
+        let mut headers = HashMap::new();
+        headers.insert("Accept".into(), "*/*".into());
+        let resp = host_http_request("GET", api, &headers, None, None, 2 * 1024 * 1024, 6).await;
+        return match resp {
+            Ok(r) => {
+                let status = r.get("status").and_then(Value::as_u64).unwrap_or(0);
+                let text = r.get("text").and_then(Value::as_str).unwrap_or("");
+                let ok = (200..300).contains(&status) && is_hpp_plugin_code(text);
+                SubscriptionProbeResult { id, ok, ms: started.elapsed().as_millis() as u64, playable: ok, reason: if ok { None } else { Some(crate::i18n_err::key("source.invalidResponse")) } }
+            }
+            Err(e) => SubscriptionProbeResult { id, ok: false, ms: started.elapsed().as_millis() as u64, playable: false, reason: Some(short_probe_error(&e, false)) },
+        };
     }
     if kind == "live-url" || kind == "maccms-xml" {
         let started = Instant::now();
@@ -1907,6 +1996,301 @@ pub(crate) fn build_maccms_package(
 }
 
 
+// ---- HPP 1.0 plugin list (HGhub manifest) adapter ----
+//
+// A plugin list is `{ name, description, plugins: [{ id, name, version, url,
+// description }] }`; each url points at a single-file ESM source
+// (`export const meta = {...}` + `export default function (hg) {...}`).
+// Importing wraps the plugin code in hpp_adapter.js, which provides the `hg`
+// host API over the HGhubX QuickJS host and maps the capability namespaces
+// (home/catalog/search/media) onto the HGhubX source contract.
+
+const HPP_ADAPTER_JS: &str = include_str!("hpp_adapter.js");
+const HPP_ADAPTER_MARKER: &str = "// --- HGhubX contract mapping ---";
+
+pub(crate) fn is_hpp_plugin_code(raw: &str) -> bool {
+    raw.contains("export const meta") && raw.contains("export default")
+}
+
+fn hpp_source_id(key: &str) -> String {
+    let mut slug = String::from("hpp.");
+    for ch in key.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '.' | '-' | '_') {
+            slug.push(ch);
+        } else {
+            slug.push('-');
+        }
+    }
+    while slug.ends_with('.') || slug.ends_with('-') || slug.ends_with('_') {
+        slug.pop();
+    }
+    if slug.len() > 96 {
+        slug.truncate(96);
+        while slug.ends_with('.') || slug.ends_with('-') || slug.ends_with('_') {
+            slug.pop();
+        }
+    }
+    if is_safe_id(&slug) {
+        slug
+    } else {
+        format!("hpp.{}", sha256_short_hex(key))
+    }
+}
+
+#[derive(Debug, Default)]
+struct HppMeta {
+    id: Option<String>,
+    name: Option<String>,
+    version: Option<String>,
+    description: Option<String>,
+    author: Option<String>,
+    link_domains: Vec<String>,
+    allow_insecure_http: bool,
+}
+
+/// Extract a JS string literal following `field:` inside the meta object.
+fn hpp_meta_string(meta: &str, field: &str) -> Option<String> {
+    let needle = format!("{field}:");
+    let mut search_from = 0usize;
+    while let Some(pos) = meta[search_from..].find(&needle) {
+        let start = search_from + pos + needle.len();
+        let rest = meta[start..].trim_start();
+        // Only accept when the field starts a line-ish position (avoid matching
+        // inside longer identifiers or string values).
+        let before = meta[..search_from + pos].chars().last();
+        if matches!(before, Some(c) if c.is_ascii_alphanumeric() || c == '_' || c == '"' || c == '\'') {
+            search_from = start;
+            continue;
+        }
+        let mut chars = rest.chars();
+        let quote = chars.next()?;
+        if quote != '\'' && quote != '"' && quote != '`' {
+            search_from = start;
+            continue;
+        }
+        let mut out = String::new();
+        let mut escaped = false;
+        for ch in chars {
+            if escaped {
+                out.push(match ch {
+                    'n' => '\n',
+                    't' => '\t',
+                    'r' => '\r',
+                    other => other,
+                });
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == quote {
+                return Some(out);
+            } else {
+                out.push(ch);
+            }
+        }
+        return None;
+    }
+    None
+}
+
+fn parse_hpp_meta(code: &str) -> HppMeta {
+    let mut meta = HppMeta::default();
+    let Some(start) = code.find("export const meta") else {
+        return meta;
+    };
+    // Meta object is small; bound the scan so later code cannot spoof fields.
+    let mut end = (start + 8192).min(code.len());
+    while end > start && !code.is_char_boundary(end) {
+        end -= 1;
+    }
+    let window = &code[start..end];
+    meta.id = hpp_meta_string(window, "id");
+    meta.name = hpp_meta_string(window, "name");
+    meta.version = hpp_meta_string(window, "version");
+    meta.description = hpp_meta_string(window, "description");
+    meta.author = hpp_meta_string(window, "author");
+    meta.allow_insecure_http = window.contains("allowInsecureHttp: true")
+        || window.contains("allowInsecureHttp:true");
+    if let Some(pos) = window.find("linkDomains") {
+        let rest = &window[pos..];
+        if let (Some(open), Some(close)) = (rest.find('['), rest.find(']')) {
+            if open < close {
+                for part in rest[open + 1..close].split(',') {
+                    let domain = part.trim().trim_matches(|c| c == '\'' || c == '"' || c == '`').trim();
+                    if !domain.is_empty() && domain.len() <= 253 {
+                        meta.link_domains.push(domain.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+    }
+    meta
+}
+
+/// Collect fetch origins for the package whitelist: declared link domains
+/// plus every literal http(s) origin in the plugin code (API/CDN hosts).
+fn hpp_collect_origins(meta: &HppMeta, code: &str) -> Vec<String> {
+    let mut origins: Vec<String> = Vec::new();
+    let mut push = |origin: String, origins: &mut Vec<String>| {
+        if origins.len() < MAX_ORIGINS && !origins.contains(&origin) {
+            origins.push(origin);
+        }
+    };
+    for domain in &meta.link_domains {
+        let host = domain.trim_start_matches("*.");
+        if host.is_empty() || host.contains('/') || host.contains(char::is_whitespace) {
+            continue;
+        }
+        push(format!("https://{host}"), &mut origins);
+        if meta.allow_insecure_http {
+            push(format!("http://{host}"), &mut origins);
+        }
+    }
+    for scheme in ["https://", "http://"] {
+        if scheme == "http://" && !meta.allow_insecure_http {
+            continue;
+        }
+        let mut rest = code;
+        while let Some(pos) = rest.find(scheme) {
+            rest = &rest[pos + scheme.len()..];
+            let host_end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':')))
+                .unwrap_or(rest.len());
+            let host = &rest[..host_end];
+            let hostname = host.split(':').next().unwrap_or("");
+            if hostname.contains('.')
+                && !hostname.ends_with(".example.com")
+                && hostname != "example.com"
+                && hostname != "www.w3.org"
+            {
+                push(format!("{scheme}{host}"), &mut origins);
+            }
+            if origins.len() >= MAX_ORIGINS {
+                break;
+            }
+        }
+    }
+    origins
+}
+
+fn transform_hpp_code(code: &str) -> String {
+    let mut out = code.to_string();
+    out = out.replacen("export const meta", "const __HPP_META__", 1);
+    if out.contains("export default function") {
+        out = out.replacen("export default function", "const __HPP_FACTORY__ = function", 1);
+    } else if out.contains("export default") {
+        out = out.replacen("export default", "const __HPP_FACTORY__ =", 1);
+    }
+    // Drop bare export lists (`export { a, b };`) if present.
+    while let Some(pos) = out.find("export {") {
+        match out[pos..].find('}') {
+            Some(end) => {
+                let mut tail = pos + end + 1;
+                if out[tail..].starts_with(';') {
+                    tail += 1;
+                }
+                out.replace_range(pos..tail, "");
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+pub(crate) fn build_hpp_package(
+    site: &SubscriptionSiteInput,
+    plugin_code: &str,
+) -> Result<SourcePackage, String> {
+    if !is_hpp_plugin_code(plugin_code) {
+        return Err(crate::i18n_err::key("source.invalidManifest"));
+    }
+    let meta = parse_hpp_meta(plugin_code);
+    let key = meta
+        .id
+        .clone()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| site.name.clone());
+    let id = match site.id.as_deref().map(str::trim).filter(|v| is_safe_id(v)) {
+        Some(valid) => valid.to_string(),
+        None => hpp_source_id(&key),
+    };
+    let name = sanitize_label(meta.name.as_deref().unwrap_or(&site.name), &key, 80);
+    let version = meta
+        .version
+        .clone()
+        .filter(|v| {
+            let v = v.trim();
+            !v.is_empty()
+                && v.len() <= 32
+                && v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+        })
+        .unwrap_or_else(|| "1.0.0".into());
+    let origins = hpp_collect_origins(&meta, plugin_code);
+    let (prelude, epilogue) = HPP_ADAPTER_JS
+        .split_once(HPP_ADAPTER_MARKER)
+        .unwrap_or((HPP_ADAPTER_JS, ""));
+    let code = format!(
+        "{prelude}\n{}\n{HPP_ADAPTER_MARKER}{epilogue}",
+        transform_hpp_code(plugin_code)
+    );
+    let pkg = SourcePackage {
+        schema_version: CURRENT_SCHEMA_VERSION,
+        manifest: SourceManifest {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            id,
+            name,
+            version,
+            api_version: SUPPORTED_API_VERSION.into(),
+            description: sanitize_label(
+                meta.description.as_deref().unwrap_or("HPP plugin"),
+                "HPP plugin",
+                200,
+            ),
+            author: sanitize_label(meta.author.as_deref().unwrap_or("community"), "community", 80),
+            runtime: SourceRuntime { kind: "quickjs".into(), entry: "inline".into() },
+            network: SourceNetwork {
+                origins,
+                media_origins: vec![],
+                publish_origins: vec![],
+                mode: None,
+            },
+            capabilities: SourceCapabilities {
+                home: true,
+                search: true,
+                catalog: CatalogCapabilities {
+                    categories: true,
+                    topics: Some(true),
+                    tags: false,
+                    rankings: false,
+                    authors: false,
+                },
+                detail: DetailCapabilities { episodes: true, related: false, comments: false },
+                playback: PlaybackCapabilities {
+                    hls: true,
+                    mp4: true,
+                    flv: true,
+                    subtitles: false,
+                    qualities: false,
+                    danmaku: false,
+                },
+                posts: false,
+                account: false,
+                lines: false,
+            },
+            media: None,
+            catalog: None,
+            links: None,
+            account: None,
+        },
+        code,
+        update_urls: vec![site.api.trim().to_string()],
+        signature: None,
+        code_sha256: Default::default(),
+    };
+    validate_package(&pkg)?;
+    Ok(pkg)
+}
+
+
 // ---- Live channel connectivity probe (测活清理) ----
 //
 // A txt/m3u playlist can carry tens of thousands of channels, most of them
@@ -2467,6 +2851,120 @@ mod tests {
         .to_string();
         assert!(parse_subscription(&pkg_json, &HashSet::new()).unwrap().is_none());
         assert!(parse_subscription("hghubx-src://abc123", &HashSet::new()).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn hpp_plugin_list_parses_relative_urls_and_adapter_maps_contract() {
+        // HGhub HPP manifest: no schemaVersion, plugin urls relative to the
+        // manifest URL (the reported missing-field failure).
+        let manifest = json!({
+            "name": "插件集",
+            "description": "HPP 1.0 单文件源合集",
+            "plugins": [
+                { "id": "demo", "name": "演示源", "version": "1.0.1", "url": "plugins/demo.js", "description": "演示" },
+                { "id": "sub", "name": "子列表源", "version": "1.0.0", "url": "../plugins/sub.js", "description": "" },
+                { "id": "bad", "name": "坏条目", "version": "1.0.0", "url": "", "description": "" }
+            ]
+        })
+        .to_string();
+        let preview = parse_subscription_with_base(
+            &manifest,
+            &HashSet::new(),
+            Some("https://raw.example.com/repo/main/subs/vod.json"),
+        )
+        .unwrap()
+        .expect("detected hpp_plugins");
+        assert_eq!(preview.format, "hpp_plugins");
+        assert_eq!(preview.items.len(), 2);
+        assert_eq!(preview.skipped_unsupported_count, 1);
+        assert_eq!(preview.items[0].id, "hpp.demo");
+        assert_eq!(preview.items[0].kind, "hpp-plugin");
+        assert_eq!(preview.items[0].api, "https://raw.example.com/repo/main/subs/plugins/demo.js");
+        assert_eq!(preview.items[1].api, "https://raw.example.com/repo/main/plugins/sub.js");
+        // Without a base URL relative entries cannot resolve.
+        let no_base = parse_subscription(&manifest, &HashSet::new());
+        assert!(no_base.is_err());
+
+        let plugin_code = r#"
+export const meta = {
+  id: 'demo', name: '演示源', version: '1.0.1', protocol: 1,
+  description: '演示 HPP 源', author: 'community', kind: 'source',
+  linkDomains: ['example.com', 'www.example.com'],
+  defaultHeaders: { Referer: 'https://example.com/' },
+};
+export default function (hg) {
+  return {
+    home: { async getSections() {
+      const res = await hg.http.fetch({ url: 'https://example.com/list', responseType: 'text' });
+      const doc = hg.html.parse(res.data);
+      const items = doc.select('.card').map((el) => {
+        const a = el.first('a');
+        return { id: a.attr('href'), title: a.text(), cover: 'https://example.com/c.jpg' };
+      });
+      return { items: [{ id: 'latest', layout: 'grid', items }], next: null };
+    } },
+    catalog: {
+      async getCategories() { return [{ id: 'movie', label: '电影' }]; },
+      async list() { return { items: [{ id: '/v/abc', title: 'Film A' }], next: null }; },
+    },
+    search: { async search(params) { return { items: [{ id: '/v/abc', title: 'Film A ' + params.query }], next: null }; } },
+    media: {
+      async getDetail(params) {
+        return { id: params.id, title: 'Film A', playlists: [{ id: 'main', episodes: [
+          { id: params.id + '/1', index: 1, label: '1' },
+          { id: params.id + '/2', index: 2, label: '2' },
+        ] }] };
+      },
+      async resolvePlayback() {
+        const md5 = hg.codec.hexEncode(hg.crypto.digest('md5', 'x'));
+        return { streams: [{ url: 'https://cdn.example.com/' + md5 + '.m3u8', kind: 'media', format: 'hls', headers: { Referer: 'https://example.com/' } }] };
+      },
+    },
+  };
+}
+"#;
+        let site = SubscriptionSiteInput {
+            id: Some(preview.items[0].id.clone()),
+            name: preview.items[0].name.clone(),
+            api: preview.items[0].api.clone(),
+            kind: Some("hpp-plugin".into()),
+            probe_live: false,
+            aggregate_live: false,
+        };
+        let pkg = build_hpp_package(&site, plugin_code).expect("valid hpp package");
+        assert_eq!(pkg.manifest.id, "hpp.demo");
+        assert_eq!(pkg.manifest.version, "1.0.1");
+        assert!(pkg.manifest.network.origins.contains(&"https://example.com".to_string()));
+        assert!(pkg.manifest.network.origins.contains(&"https://cdn.example.com".to_string()));
+
+        let store = Arc::new(SourceStore::new());
+        let init_res = invoke_source(store.clone(), pkg.clone(), "init", json!({}), Some(6))
+            .await
+            .expect("hpp init succeeds in QuickJS");
+        assert_eq!(init_res["ok"], json!(true));
+
+        let mut test_pkg = pkg;
+        test_pkg.code = format!(
+            "const __realHost = host; {{ const host = Object.assign({{}}, __realHost, {{ fetchAsync: async () => ({{ ok: true, status: 200, url: 'https://example.com/list', headers: {{}}, text: '<div class=\"card\"><a href=\"/v/abc\">Film A</a></div>' }}) }});\n{}\n}}",
+            test_pkg.code
+        );
+        let home_res = invoke_source(store.clone(), test_pkg.clone(), "home", json!({ "page": 1, "size": 20 }), Some(6))
+            .await
+            .expect("hpp home maps sections");
+        assert_eq!(home_res["items"][0]["title"], json!("Film A"));
+        let video_id = home_res["items"][0]["id"].clone();
+        assert!(video_id.as_u64().is_some_and(|n| n > 0));
+
+        let detail_res = invoke_source(store.clone(), test_pkg.clone(), "detail", json!({ "id": video_id }), Some(6))
+            .await
+            .expect("hpp detail maps playlists");
+        assert_eq!(detail_res["episodes"].as_array().map(|a| a.len()), Some(2));
+
+        let play_res = invoke_source(store.clone(), test_pkg.clone(), "playback", json!({ "id": video_id, "ep": 2 }), Some(6))
+            .await
+            .expect("hpp playback maps streams");
+        assert!(play_res["video_url"].as_str().is_some_and(|u| u.ends_with(".m3u8")));
+        assert_eq!(play_res["headers"]["Referer"], json!("https://example.com/"));
     }
 
     #[tokio::test]
