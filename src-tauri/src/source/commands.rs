@@ -1292,7 +1292,7 @@ pub async fn source_import_subscription(
         let pct = 2 + ((probed_done * 43) / total.max(1)) as u8;
         emit_transfer_progress(&app, "import", "parsing", probed_done, total, Some(pct));
     }
-    probed.sort_by_key(|(idx, _, _)| *idx);
+    probed.sort_by_key(|(idx, _, _, _)| *idx);
 
     let store = store_arc();
     let allow_untrusted = store.allow_untrusted();
