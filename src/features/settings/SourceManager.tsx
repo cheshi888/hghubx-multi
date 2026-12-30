@@ -456,12 +456,11 @@ export default function SourceManager({
       if (failedNote) setError(failedNote);
       const probeNote = (res.liveProbe ?? [])
         .map((s) =>
-          tr(
-            s.cancelled ? "source.liveProbeCancelled" : "source.liveProbeDone",
+          (s.cancelled ? tr("source.liveProbeCancelled", s.keptChannels, s.totalChannels, s.removedChannels) : tr("source.liveProbeDone",
             s.keptChannels,
             s.totalChannels,
             s.removedChannels,
-          ),
+          )),
         )
         .join(" · ");
       toast(
@@ -583,12 +582,9 @@ export default function SourceManager({
       const stats = await api.sourceProbeLiveCleanup(id);
       notifySourceChanged(await load());
       toast(
-        tr(
-          stats.cancelled ? "source.liveProbeCancelled" : "source.liveProbeDone",
-          stats.keptChannels,
-          stats.totalChannels,
-          stats.removedChannels,
-        ),
+        stats.cancelled
+          ? tr("source.liveProbeCancelled", stats.keptChannels, stats.totalChannels, stats.removedChannels)
+          : tr("source.liveProbeDone", stats.keptChannels, stats.totalChannels, stats.removedChannels),
         "ok",
       );
     } catch (e) {
