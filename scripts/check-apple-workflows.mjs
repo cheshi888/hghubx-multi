@@ -458,7 +458,10 @@ function hasUncommentedCommand(runText, pattern, depth = 0) {
 }
 
 function checkWorkflows(errors) {
-  const workflows = [".github/workflows/release.yml"];
+  // Fork builds iOS via ios-multi.yml; upstream release.yml is absent here.
+  const workflows = [".github/workflows/release.yml"].filter((rel) =>
+    fs.existsSync(path.join(root, rel))
+  );
   for (const relPath of workflows) {
     let doc;
     try {
