@@ -401,6 +401,7 @@ fn is_subscription_json(val: &Value) -> bool {
     }
     obj.get("api_site").and_then(Value::as_object).is_some()
         || obj.get("sites").and_then(Value::as_array).is_some()
+        || obj.get("plugins").and_then(Value::as_array).is_some()
 }
 
 /// TVBox configs in the wild are often JSON-with-comments: a leading `// ...` banner line,
@@ -506,7 +507,7 @@ fn try_parse_json_bytes(bytes: &[u8]) -> Option<Value> {
     let clean = text.trim_start_matches('\u{feff}').trim();
     // Fast-path skip non-subscription JSON objects (e.g. multi-megabyte source bundles) before
     // building a full `serde_json::Value` AST.
-    if !clean.contains("\"api_site\"") && !clean.contains("\"sites\"") {
+    if !clean.contains("\"api_site\"") && !clean.contains("\"sites\"") && !clean.contains("\"plugins\"") {
         return None;
     }
     if clean.starts_with('{') {
