@@ -2808,7 +2808,7 @@ mod tests {
     #[test]
     fn parses_tvbox_type1_and_rejects_jar_only_config() {
         let jar_only = json!({
-            "spider": "https://cdn.example.com/spider.jar",
+            "spider": "https://cdn.testcdn.com/spider.jar",
             "sites": [
                 { "key": "s1", "name": "JAR站", "type": 3, "api": "csp_Example" }
             ]
@@ -2821,7 +2821,7 @@ mod tests {
         // trailing commas; URLs inside strings must survive comment stripping.
         let mixed = r#"//以下全部来自网络，仅供学习使用
         {
-            "spider": "https://cdn.example.com/spider.jar;md5;abc",
+            "spider": "https://cdn.testcdn.com/spider.jar;md5;abc",
             /* lives */ "lives": [
                 { "name": "直播", "url": "https://live.example.com/list.txt", "type": 0 },
             ],
@@ -2918,7 +2918,7 @@ export default function (hg) {
       },
       async resolvePlayback() {
         const md5 = hg.codec.hexEncode(hg.crypto.digest('md5', 'x'));
-        return { streams: [{ url: 'https://cdn.example.com/' + md5 + '.m3u8', kind: 'media', format: 'hls', headers: { Referer: 'https://example.com/' } }] };
+        return { streams: [{ url: 'https://cdn.testcdn.com/' + md5 + '.m3u8', kind: 'media', format: 'hls', headers: { Referer: 'https://example.com/' } }] };
       },
     },
   };
@@ -2936,7 +2936,7 @@ export default function (hg) {
         assert_eq!(pkg.manifest.id, "hpp.demo");
         assert_eq!(pkg.manifest.version, "1.0.1");
         assert!(pkg.manifest.network.origins.contains(&"https://example.com".to_string()));
-        assert!(pkg.manifest.network.origins.contains(&"https://cdn.example.com".to_string()));
+        assert!(pkg.manifest.network.origins.contains(&"https://cdn.testcdn.com".to_string()));
 
         let store = Arc::new(SourceStore::new());
         let init_res = invoke_source(store.clone(), pkg.clone(), "init", json!({}), Some(6))
@@ -3029,7 +3029,7 @@ export default function (hg) {
                 "vod_actor": "张三,李四",
                 "vod_content": "<p>一段<b>太空</b>旅程</p>",
                 "vod_play_from": "shareyun$$$hkm3u8",
-                "vod_play_url": "第1集$https://share.example.com/play/1#第2集$https://share.example.com/play/2$$$第1集$https://cdn.example.com/ep1.m3u8#第2集$https://cdn.example.com/ep2.m3u8"
+                "vod_play_url": "第1集$https://share.example.com/play/1#第2集$https://share.example.com/play/2$$$第1集$https://cdn.testcdn.com/ep1.m3u8#第2集$https://cdn.testcdn.com/ep2.m3u8"
             }]
         })
         .to_string();
@@ -3058,13 +3058,13 @@ export default function (hg) {
             .await
             .expect("detail prefers m3u8 group");
         assert_eq!(detail_res["description"], json!("一段 太空 旅程"));
-        assert_eq!(detail_res["video_url"], json!("https://cdn.example.com/ep1.m3u8"));
+        assert_eq!(detail_res["video_url"], json!("https://cdn.testcdn.com/ep1.m3u8"));
         assert_eq!(detail_res["episodes"].as_array().unwrap().len(), 2);
 
         let play_res = invoke_source(store.clone(), test_pkg, "playback", json!({ "id": 8801, "ep": 2 }), Some(6))
             .await
             .expect("playback resolves episode 2");
-        assert_eq!(play_res["video_url"], json!("https://cdn.example.com/ep2.m3u8"));
+        assert_eq!(play_res["video_url"], json!("https://cdn.testcdn.com/ep2.m3u8"));
     }
 
     #[tokio::test]
