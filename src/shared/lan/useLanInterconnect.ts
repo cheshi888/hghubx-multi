@@ -11,6 +11,7 @@ import { N_, tr, trDynamic } from "../i18n";
 import { parseLanQrTarget, setKnownLocalLanIps } from "../lib/qrDecode";
 import { readLanBgSync, writeLanBgSync } from "../storage/storage";
 import { mergeAndSortLanPeers } from "./peers";
+import type { LanSyncRole } from "./merge";
 import { setActiveLanSessionSnapshot } from "./activeSession";
 import {
   LAN_EVENTS,
@@ -52,8 +53,12 @@ export type LanSyncSelection = {
   contentPrefs?: boolean;
   /** Include source organization (`group` / `note` / `pinned`). Default `true`. */
   sourceOrg?: boolean;
-  /** Include playback preferences (`preferHevc` / `autoLine` / `lineBySource`). Default `true`. */
+  /** Include playback preferences (`preferHevc` / `autoLine` / `lineBySource` / skip / ad filter / auto-next). Default `true`. */
   playbackPrefs?: boolean;
+  /** Include danmaku servers & filter rules (without overwriting device-local font size/style). Default `true`. */
+  danmakuConfig?: boolean;
+  /** Include custom/system network proxy settings (explicit opt-in ONLY, default `false`). */
+  networkProxy?: boolean;
 };
 
 export type LanLegacySyncAdapter = {
@@ -71,7 +76,7 @@ export type UseLanInterconnectOptions = {
   getLocalSnapshot: () => LanSyncPayload | Promise<LanSyncPayload>;
   applyIncomingSync: (
     payload: LanSyncPayload,
-    meta?: { fromDeviceId?: string; fromName?: string },
+    meta?: { fromDeviceId?: string; fromName?: string; role?: LanSyncRole },
   ) => void | string | Promise<void | string>;
   onSourcesChanged?: (event?: { importedCount: number; fromName?: string }) => void | Promise<void>;
   onCookiesReceived?: (event: SourceCookiesUpdatedEvent) => void;
@@ -129,12 +134,19 @@ export type LanInterconnectHandle = {
 export { mergeAndSortLanPeers };
 
 function filterSyncPayload(snapshot: LanSyncPayload, selection?: LanSyncSelection): LanSyncPayload {
-  if (!selection) return snapshot;
+  if (!selection) {
+    // Even without an explicit selection object, never auto-include sensitive networkProxy unless requested.
+    if (!snapshot.networkProxy) return snapshot;
+    const { networkProxy: _omit, ...rest } = snapshot;
+    return rest;
+  }
   const out: LanSyncPayload = {};
   const includeLibraries = selection.libraries !== false;
   const includeContentPrefs = selection.contentPrefs !== false;
   const includeSourceOrg = selection.sourceOrg !== false;
   const includePlaybackPrefs = selection.playbackPrefs !== false;
+  const includeDanmaku = selection.danmakuConfig !== false;
+  const includeNetworkProxy = selection.networkProxy === true;
   const subset = selection.librarySourceIds ? new Set(selection.librarySourceIds) : null;
 
   if (includeLibraries && snapshot.libraries) {
@@ -164,6 +176,12 @@ function filterSyncPayload(snapshot: LanSyncPayload, selection?: LanSyncSelectio
   }
   if (includePlaybackPrefs && snapshot.playbackPrefs) {
     out.playbackPrefs = snapshot.playbackPrefs;
+  }
+  if (includeDanmaku && snapshot.danmakuConfig) {
+    out.danmakuConfig = snapshot.danmakuConfig;
+  }
+  if (includeNetworkProxy && snapshot.networkProxy) {
+    out.networkProxy = snapshot.networkProxy;
   }
   return out;
 }
@@ -437,6 +455,7 @@ export function useLanInterconnect(options: UseLanInterconnectOptions): LanInter
         optionsRef.current.applyIncomingSync(ev.payload, {
           fromDeviceId: ev.fromDeviceId,
           fromName: ev.fromName,
+          role: "responder",
         }),
       )
         .then((summary) => {
@@ -854,12 +873,18 @@ export function useLanInterconnect(options: UseLanInterconnectOptions): LanInter
       const fullSnapshot = await optionsRef.current.getLocalSnapshot();
       await api.lanUpdateLocalSnapshot(fullSnapshot).catch(() => {});
       const payload = filterSyncPayload(fullSnapshot, selection);
+      // Explicitly request the peer's pins / danmaku / proxy even when this device has defaults.
+      if (selection?.sourceOrg !== false) payload.sourceOrg ??= {};
+      if (selection?.danmakuConfig !== false) {
+        payload.danmakuConfig ??= { servers: [], blockedKeywords: [] };
+      }
       const res = await api.lanSyncState(session.sessionId, payload);
       if (res.remotePayload) {
         const filteredRemote = filterSyncPayload(res.remotePayload, selection);
         const summary = await optionsRef.current.applyIncomingSync(filteredRemote, {
           fromDeviceId: session.peer.deviceId,
           fromName: session.peer.name,
+          role: "initiator",
         });
         if (mountedRef.current && typeof summary === "string" && summary) {
           setNotice(summary);

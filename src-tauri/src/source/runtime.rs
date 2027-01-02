@@ -84,7 +84,7 @@ static BYTECODE_CACHE: Lazy<Mutex<crate::cache::LruCache<Arc<Vec<u8>>>>> = Lazy:
 static BYTECODE_COMPILE_LOCKS: Lazy<Mutex<HashMap<String, ArcWeak<Mutex<()>>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
-pub(super) fn active_source_epoch() -> u64 {
+pub(crate) fn active_source_epoch() -> u64 {
     ACTIVE_SOURCE_EPOCH.load(Ordering::Acquire)
 }
 
@@ -3281,6 +3281,7 @@ fn sanitize_app_error(raw: &str) -> Option<String> {
 }
 
 /// Execute one method on a QuickJS source package in a bounded, isolated sandbox.
+#[cfg(test)]
 pub async fn invoke_source(
     store: Arc<SourceStore>,
     pkg: impl Into<Arc<SourcePackage>>,
@@ -3289,6 +3290,72 @@ pub async fn invoke_source(
     timeout_secs: Option<u64>,
 ) -> Result<Value, String> {
     invoke_source_with_ctx(store, pkg.into(), method, input, None, None, timeout_secs).await
+}
+
+enum ScopeLine {
+    /// Detached init/check scope: never inherits global `net::base()`,
+    /// `TRUSTED_MIRRORS`, `cookie_origins`, or `auth_token`. May pin `baseUrl`
+    /// to a specific fixed origin declared by the package.
+    Detached(Option<String>),
+    /// Active runtime scope with optional auth token and base override.
+    Active {
+        auth_token: Option<String>,
+        base_override: Option<String>,
+    },
+}
+
+const INIT_SINGLE_TIMEOUT_SECS: u64 = 6;
+const INIT_MULTI_TOTAL_TIMEOUT_SECS: u64 = 10;
+const INIT_MULTI_PER_MIN_SECS: u64 = 2;
+const INIT_MULTI_PER_MAX_SECS: u64 = 4;
+
+/// Return candidate `baseUrl` overrides for package-scoped init/check calls:
+/// deduplicated non-wildcard origins in declaration order, or `[None]` for
+/// offline/wildcard-only packages so they still execute once.
+pub(super) fn check_candidate_origins(pkg: &SourcePackage) -> Vec<Option<String>> {
+    let fixed = super::manifest::fixed_origins(&pkg.manifest.network.origins);
+    if fixed.is_empty() {
+        vec![None]
+    } else {
+        fixed.into_iter().map(Some).collect()
+    }
+}
+
+/// Errors that do not depend on which origin is targeted and therefore cannot
+/// succeed by retrying another declared fixed origin.
+pub(super) fn is_non_retryable_origin_error(err: &str) -> bool {
+    err == "SRC_CANCELLED"
+        || err.starts_with("SRC_UNSUPPORTED:")
+        || err.starts_with("SRC_RUNTIME: failed to load source script:")
+        || err.starts_with("SRC_RUNTIME: source did not export module.exports")
+        || err.contains("SyntaxError:")
+        || err.contains("ReferenceError:")
+        || err.contains("error.sourceBrowserFetchCancelled")
+}
+
+/// Compute the per-attempt timeout in seconds from a shared deadline and
+/// remaining candidate count. Single-origin (or final remaining) attempts get
+/// the full remaining budget; multi-origin attempts divide remaining time while
+/// keeping each try within `[min_secs, max_secs]`.
+pub(super) fn attempt_timeout_secs(
+    deadline: Instant,
+    remaining_candidates: usize,
+    total_secs: u64,
+    min_secs: u64,
+    max_secs: u64,
+) -> Option<u64> {
+    let remaining_ms = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis() as u64;
+    if remaining_ms < 500 {
+        return None;
+    }
+    let remaining_secs = remaining_ms.div_ceil(1000).clamp(1, total_secs);
+    if remaining_candidates <= 1 {
+        return Some(remaining_secs);
+    }
+    let share = remaining_secs / (remaining_candidates as u64);
+    Some(share.clamp(min_secs, max_secs).min(remaining_secs))
 }
 
 pub async fn invoke_source_with_ctx(
@@ -3306,7 +3373,10 @@ pub async fn invoke_source_with_ctx(
         method,
         input,
         None,
-        Some((auth_token, base_override)),
+        ScopeLine::Active {
+            auth_token,
+            base_override,
+        },
         timeout_secs,
         true,
         true,
@@ -3334,7 +3404,10 @@ pub(super) async fn invoke_active_source_with_ctx(
         method,
         input,
         None,
-        Some((auth_token, base_override)),
+        ScopeLine::Active {
+            auth_token,
+            base_override,
+        },
         timeout_secs,
         true,
         true,
@@ -3344,28 +3417,73 @@ pub(super) async fn invoke_active_source_with_ctx(
     .await
 }
 
-/// One-shot `init()` smoke-check used during bulk bundle imports: runs the exact same
-/// QuickJS isolation sandbox without serializing bytecode or thrashing `BYTECODE_CACHE`
-/// or the warm runtime pool.
-pub(super) async fn invoke_source_init_ephemeral(
+/// Package-scoped `init()` smoke-check used during single import, bundle import,
+/// update, and LAN sync. Runs detached from any other active source's line/token
+/// state and falls back across declared fixed origins within a bounded budget
+/// when the primary origin is unavailable.
+pub(crate) async fn invoke_source_init(
     store: Arc<SourceStore>,
     pkg: Arc<SourcePackage>,
-    timeout_secs: Option<u64>,
+    cache_bytecode: bool,
 ) -> Result<Value, String> {
-    invoke_source_in_scope(
-        store,
-        pkg,
-        "init",
-        json!({}),
-        None,
-        None,
-        timeout_secs,
-        false,
-        false,
-        None,
-        false,
-    )
-    .await
+    let candidates = check_candidate_origins(&pkg);
+    if candidates.len() <= 1 {
+        return invoke_source_in_scope(
+            store,
+            pkg,
+            "init",
+            json!({}),
+            None,
+            ScopeLine::Detached(candidates.into_iter().next().flatten()),
+            Some(INIT_SINGLE_TIMEOUT_SECS),
+            cache_bytecode,
+            false,
+            None,
+            false,
+        )
+        .await;
+    }
+    let deadline = Instant::now() + Duration::from_secs(INIT_MULTI_TOTAL_TIMEOUT_SECS);
+    let mut last_err = String::new();
+    for (idx, origin) in candidates.iter().enumerate() {
+        let Some(timeout) = attempt_timeout_secs(
+            deadline,
+            candidates.len() - idx,
+            INIT_MULTI_TOTAL_TIMEOUT_SECS,
+            INIT_MULTI_PER_MIN_SECS,
+            INIT_MULTI_PER_MAX_SECS,
+        ) else {
+            break;
+        };
+        match invoke_source_in_scope(
+            store.clone(),
+            Arc::clone(&pkg),
+            "init",
+            json!({}),
+            None,
+            ScopeLine::Detached(origin.clone()),
+            Some(timeout),
+            cache_bytecode,
+            false,
+            None,
+            false,
+        )
+        .await
+        {
+            Ok(val) => return Ok(val),
+            Err(err) => {
+                if is_non_retryable_origin_error(&err) {
+                    return Err(err);
+                }
+                last_err = err;
+            }
+        }
+    }
+    Err(if last_err.is_empty() {
+        "SRC_TIMEOUT".to_string()
+    } else {
+        last_err
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3387,7 +3505,10 @@ pub(super) async fn invoke_source_with_fallback(
         method,
         input,
         Some((fallback_method, fallback_input)),
-        Some((auth_token, base_override)),
+        ScopeLine::Active {
+            auth_token,
+            base_override,
+        },
         timeout_secs,
         true,
         true,
@@ -3398,11 +3519,13 @@ pub(super) async fn invoke_source_with_fallback(
 }
 
 /// A check belongs to the installed package, not the currently active line.
-pub(super) async fn invoke_source_for_check(
+pub(super) async fn invoke_source_for_check_origin(
     store: Arc<SourceStore>,
     pkg: Arc<SourcePackage>,
     method: &str,
     input: Value,
+    origin: Option<String>,
+    timeout_secs: u64,
 ) -> Result<Value, String> {
     invoke_source_in_scope(
         store,
@@ -3410,8 +3533,8 @@ pub(super) async fn invoke_source_for_check(
         method,
         input,
         None,
-        None,
-        Some(12),
+        ScopeLine::Detached(origin),
+        Some(timeout_secs),
         true,
         false,
         None,
@@ -3563,6 +3686,7 @@ struct SandboxJob {
     cancel_notify: Arc<tokio::sync::Notify>,
     active_epoch: Option<u64>,
     cache_bytecode: bool,
+    prewarm_only: bool,
     warm_key: WarmSlotKey,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
@@ -4618,6 +4742,16 @@ fn execute_and_reply_on_warm_worker(
         }
     }
 
+    if job.prewarm_only {
+        let retained = warm_slot
+            .as_ref()
+            .map(|slot| (slot.key.clone(), slot.store_weak.clone()));
+        drop(job);
+        push_idle(retained);
+        let _ = reply.send(Ok(Value::Null));
+        return;
+    }
+
     let (result, used_html, had_aborted, effective_deadline) = {
         let slot = warm_slot.as_mut().expect("warm slot initialized");
         slot.execute_call(&job, deadline)
@@ -4855,7 +4989,7 @@ async fn invoke_source_in_scope(
     method: &str,
     input: Value,
     fallback: Option<(&str, Value)>,
-    line_context: Option<(Option<String>, Option<String>)>,
+    line_context: ScopeLine,
     timeout_secs: Option<u64>,
     cache_bytecode: bool,
     use_warm_pool: bool,
@@ -4901,7 +5035,7 @@ async fn invoke_source_in_scope_inner(
     method: &str,
     input: Value,
     fallback: Option<(&str, Value)>,
-    line_context: Option<(Option<String>, Option<String>)>,
+    line_context: ScopeLine,
     timeout_secs: Option<u64>,
     cache_bytecode: bool,
     use_warm_pool: bool,
@@ -4916,7 +5050,7 @@ async fn invoke_source_in_scope_inner(
     let fallback_owned = fallback.map(|(fb_method, fb_input)| (fb_method.to_string(), fb_input));
     let handle = tokio::runtime::Handle::current();
     let timeout = timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS).clamp(1, 20);
-    let has_line_context = line_context.is_some();
+    let has_line_context = matches!(line_context, ScopeLine::Active { .. });
     let allow_interactive_browser =
         interactive && has_line_context && !matches!(method, "init" | "discoverMirrors" | "probeLine");
     let interactive_budget = allow_interactive_browser.then(|| Arc::new(AtomicBool::new(false)));
@@ -4938,7 +5072,7 @@ async fn invoke_source_in_scope_inner(
             }
         }
         Err(()) => {
-            if let Some((_, base_override)) = &line_context {
+            if let ScopeLine::Active { base_override, .. } = &line_context {
                 let base = base_override.clone().unwrap_or_else(crate::net::base);
                 if super::browser_fetch::is_interactive_round_active_for_origin(&pkg.manifest.id, &base) {
                     return Err(crate::i18n_err::key("error.sourceBrowserFetchNeedsVerification"));
@@ -4966,7 +5100,10 @@ async fn invoke_source_in_scope_inner(
     };
     allowed_origins.extend(pkg.manifest.network.publish_origins.clone());
     let (auth_token, active_line) = match line_context {
-        Some((auth_token, base_override)) => {
+        ScopeLine::Active {
+            auth_token,
+            base_override,
+        } => {
             let mirrors = crate::lines::trusted_mirrors_snapshot();
             allowed_origins.extend(mirrors.iter().cloned());
             navigation_origins.extend(mirrors.iter().cloned());
@@ -4994,7 +5131,7 @@ async fn invoke_source_in_scope_inner(
             }
             (auth_token.filter(|t| !t.is_empty()), active_line)
         }
-        None => (None, String::new()),
+        ScopeLine::Detached(base_override) => (None, base_override.unwrap_or_default()),
     };
     let base_url = if !active_line.is_empty()
         && url::Url::parse(&active_line)
@@ -5067,6 +5204,7 @@ async fn invoke_source_in_scope_inner(
         cancel_notify,
         active_epoch,
         cache_bytecode,
+        prewarm_only: false,
         warm_key,
         _permit: permit,
     });
@@ -5089,6 +5227,120 @@ async fn invoke_source_in_scope_inner(
     tokio::task::spawn_blocking(move || run_ephemeral_sandbox_job(*job))
         .await
         .map_err(|e| format!("SRC_RUNTIME: sandbox thread failed: {e}"))?
+}
+
+/// Fire-and-forget zero-network pre-warming of QuickJS bytecode and a single warm worker
+/// for the currently active source (called on cold boot `source::bind`, `source_activate`,
+/// and import activation). Never invokes plugin methods or performs network I/O, and aborts
+/// immediately if another source switch occurs.
+pub(crate) fn prewarm_active_source(store: Arc<SourceStore>) {
+    let Some(handle) = crate::runtime_handle() else {
+        return;
+    };
+    let handle_for_job = handle.clone();
+    handle.spawn(async move {
+        let epoch = active_source_epoch();
+        let Some(snap) = store.active_snapshot() else {
+            return;
+        };
+        let pkg = Arc::clone(&snap.package);
+        let active_line = crate::net::base();
+        let mut check_origins = snap.allowed_origins.clone();
+        check_origins.extend(crate::lines::trusted_mirrors_snapshot());
+        if pkg.manifest.capabilities.lines
+            && !active_line.is_empty()
+            && !check_origins
+                .iter()
+                .any(|o| o.eq_ignore_ascii_case(&active_line))
+        {
+            check_origins.push(active_line.clone());
+        }
+        let base_url = if !active_line.is_empty()
+            && url::Url::parse(&active_line)
+                .ok()
+                .is_some_and(|u| origin_allowed(&u, &check_origins))
+        {
+            active_line
+        } else {
+            snap.default_origin.clone()
+        };
+
+        let warm_key = WarmSlotKey {
+            source_id: pkg.manifest.id.clone(),
+            version: pkg.manifest.version.clone(),
+            code_sha256: pkg.code_sha256().to_string(),
+            manifest_digest: pkg.manifest_info_digest(),
+            base_url: base_url.clone(),
+            strict_security: crate::network_policy::strict_security(),
+            has_line_context: true,
+            auth_token_digest: None,
+            session_epoch: AUTH_SESSION_EPOCH.load(Ordering::Acquire),
+            store_ptr: Arc::as_ptr(&store) as usize,
+        };
+
+        let already_warm = {
+            let bc_key = bytecode_cache_key(&pkg);
+            let has_bc = BYTECODE_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&bc_key)
+                .is_some();
+            has_bc && {
+                let pool = WARM_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                pool.idle.iter().any(|w| {
+                    w.last_slot.as_ref().is_some_and(|(k, weak)| {
+                        *k == warm_key
+                            && weak
+                                .upgrade()
+                                .is_some_and(|existing| Arc::ptr_eq(&existing, &store))
+                    })
+                })
+            }
+        };
+        if already_warm || is_source_switched(Some(epoch)) {
+            return;
+        }
+
+        let Ok(permit) = Arc::clone(&QUICKJS_SEM).try_acquire_owned() else {
+            return;
+        };
+        if is_source_switched(Some(epoch)) {
+            return;
+        }
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(tokio::sync::Notify::new());
+        let job = Box::new(SandboxJob {
+            media_capture: None,
+            trace: None,
+            store,
+            pkg,
+            method: String::new(),
+            input: Value::Null,
+            fallback: None,
+            auth_token: None,
+            base_url,
+            allowed_origins: Vec::new(),
+            navigation_origins: Vec::new(),
+            publish_origins: Vec::new(),
+            cookie_origins: Vec::new(),
+            allow_interactive_browser: false,
+            interactive_budget: None,
+            handle: handle_for_job,
+            timeout_secs: 6,
+            cancel_flag,
+            cancel_notify,
+            active_epoch: Some(epoch),
+            cache_bytecode: true,
+            prewarm_only: true,
+            warm_key,
+            _permit: permit,
+        });
+
+        if let Ok(reply_rx) = try_dispatch_warm(job) {
+            let _ = reply_rx.await;
+        }
+    });
 }
 
 #[cfg(test)]

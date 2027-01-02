@@ -1,11 +1,18 @@
 import { api, type TvSyncEnvelope } from "../shared/api/api";
 import { tr } from "../shared/i18n";
-import { applyIncomingSourceOrganization } from "../shared/lan/merge";
+import {
+  applyIncomingSourceOrganization,
+  effectivePlaybackPrefsUpdatedAt,
+  shouldApplyIncomingPlaybackPrefs,
+  shouldApplyIncomingProxy,
+  type LanSyncRole,
+} from "../shared/lan/merge";
 import type { LanSyncPayload } from "../shared/lan/types";
 import { mergeContentPreferences } from "../shared/model/contentPreferences";
 import { setAutoLine } from "../shared/network/autoLine";
+import { mergeIncomingDanmakuConfig } from "../features/danmaku/danmakuStore";
 import { mergeSourceLibraryBuckets, mergeSyncedLibrary } from "./library";
-import { setPlaybackPreferences } from "./preferences";
+import { getPlaybackPreferencesUpdatedAt, setPlaybackPreferences } from "./preferences";
 
 export async function applyTvSyncEnvelope(env: TvSyncEnvelope): Promise<string> {
   const { sync, source } = env;
@@ -59,6 +66,7 @@ export type TvLanSyncApplyResult = {
   history: number;
   sourcesMerged: number;
   prefsApplied: boolean;
+  lineApplied: boolean;
 };
 
 /** Apply a source-scoped v2 `LanSyncPayload` into TV IndexedDB library and preferences. */
@@ -67,6 +75,7 @@ export async function applyTvLanSyncPayload(
   options?: {
     installedSourceIds?: Iterable<string>;
     activeSourceId?: string | null;
+    role?: LanSyncRole;
   },
 ): Promise<TvLanSyncApplyResult> {
   if (!payload || typeof payload !== "object") {
@@ -77,9 +86,11 @@ export async function applyTvLanSyncPayload(
       history: 0,
       sourcesMerged: 0,
       prefsApplied: false,
+      lineApplied: false,
     };
   }
 
+  const role: LanSyncRole = options?.role ?? "responder";
   const parts: string[] = [];
   let favs = 0;
   let postFavs = 0;
@@ -98,6 +109,7 @@ export async function applyTvLanSyncPayload(
   }
 
   let prefsApplied = false;
+  let lineApplied = false;
   if (payload.contentPrefs) {
     mergeContentPreferences(payload.contentPrefs);
     prefsApplied = true;
@@ -108,11 +120,37 @@ export async function applyTvLanSyncPayload(
     }
   }
 
+  if (payload.danmakuConfig) {
+    const dmRes = mergeIncomingDanmakuConfig(payload.danmakuConfig, options?.installedSourceIds);
+    if (dmRes.changed) {
+      parts.push(tr("lan.danmakuSynced"));
+    }
+  }
+
   const pb = payload.playbackPrefs;
-  if (pb) {
+  if (pb && shouldApplyIncomingPlaybackPrefs(getPlaybackPreferencesUpdatedAt(), pb, role)) {
+    const incomingTs = effectivePlaybackPrefsUpdatedAt(pb);
+    const patch: Parameters<typeof setPlaybackPreferences>[0] = {};
     if (typeof pb.preferHevc === "boolean") {
+      patch.quality = pb.preferHevc ? "hevc" : "main";
+    }
+    if (typeof pb.skipIntroSecs === "number" && Number.isFinite(pb.skipIntroSecs)) {
+      patch.skipIntroSecs = pb.skipIntroSecs;
+    }
+    if (typeof pb.skipOutroSecs === "number" && Number.isFinite(pb.skipOutroSecs)) {
+      patch.skipOutroSecs = pb.skipOutroSecs;
+    }
+    if (typeof pb.hlsAdFilter === "boolean") {
+      patch.hlsAdFilter = pb.hlsAdFilter;
+      void api.hlsAdFilterSet(pb.hlsAdFilter).catch(() => {});
+    }
+    if (typeof pb.autoplayNext === "boolean") {
+      patch.autoplayNext = pb.autoplayNext;
+    }
+    if (Object.keys(patch).length > 0) {
+      if (incomingTs > 0) patch.updatedAt = incomingTs;
       try {
-        setPlaybackPreferences({ quality: pb.preferHevc ? "hevc" : "main" });
+        setPlaybackPreferences(patch);
         prefsApplied = true;
       } catch { /* keep playback responsive on storage failure */ }
     }
@@ -121,12 +159,29 @@ export async function applyTvLanSyncPayload(
     if (typeof pb.autoLine === "boolean") {
       await setAutoLine(pb.autoLine).catch(() => {});
       if (!pb.autoLine && activeLine) {
-        await api.lineSet(activeLine).catch(() => {});
+        await api.lineSet(activeLine).then(() => { lineApplied = true; }).catch(() => {});
       }
       prefsApplied = true;
     } else if (activeLine) {
-      await api.lineSet(activeLine).catch(() => {});
+      await api.lineSet(activeLine).then(() => { lineApplied = true; }).catch(() => {});
       prefsApplied = true;
+    }
+  }
+
+  if (payload.networkProxy) {
+    const px = payload.networkProxy;
+    const current = await api.proxyState().catch(() => null);
+    const localProxy = current
+      ? { mode: current.mode, url: current.url, updatedAt: current.updated_at }
+      : null;
+    if (shouldApplyIncomingProxy(localProxy, px, role)) {
+      await api
+        .proxySet(px.mode, px.mode === "custom" ? (px.url?.trim() || "") : "")
+        .then(() => {
+          window.dispatchEvent(new Event("hg:proxy-changed"));
+          parts.push(tr("lan.proxySynced"));
+        })
+        .catch(() => {});
     }
   }
 
@@ -138,5 +193,6 @@ export async function applyTvLanSyncPayload(
     history,
     sourcesMerged,
     prefsApplied,
+    lineApplied,
   };
 }

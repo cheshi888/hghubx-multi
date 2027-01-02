@@ -1,4 +1,4 @@
-import { isAndroid } from "../../shared/api/api";
+import { isAndroid, isIos } from "../../shared/api/api";
 import { tr } from "../../shared/i18n";
 import {
   enterDesktopMiniPip,
@@ -7,12 +7,15 @@ import {
   isDesktopMiniPipSupported,
   subscribeDesktopMiniPip,
 } from "../../shared/model/desktopMiniPip";
+import { isNativeUnderlayActive } from "./native/engine";
 import {
   enterNativePip,
+  hasIosNativePipController,
   isNativePipActive,
   isNativePipSupported,
   setPipTargetVideo,
   subscribeNativePip,
+  toggleIosNativePip,
 } from "./nativePip";
 import {
   isAnyWebPipActive,
@@ -27,6 +30,10 @@ export type TogglePipOptions = {
   onNotice?: (message: string) => void;
 };
 
+function isNativeProxyVideo(video?: HTMLVideoElement | null): boolean {
+  return video?.dataset.hgNativeProxy === "1" || isNativeUnderlayActive();
+}
+
 /**
  * True when manual Picture-in-Picture / floating mini-window playback is available
  * on the current runtime (never on Android TV).
@@ -35,6 +42,8 @@ export function isManualPipSupported(video?: HTMLVideoElement | null): boolean {
   if (import.meta.env.VITE_APP_EDITION === "tv") return false;
   if (isDesktopMiniPipSupported()) return true;
   if (isAndroid && isNativePipSupported()) return true;
+  if (isIos && hasIosNativePipController()) return true;
+  if (isNativeProxyVideo(video)) return false;
   return isWebPipSupported(video);
 }
 
@@ -91,6 +100,28 @@ export function toggleUniversalPip(
     if (!enterNativePip()) {
       opts.onNotice?.(tr("player.pipUnavailable"));
     }
+    return;
+  }
+
+  if (isIos && hasIosNativePipController()) {
+    if (!video || video.readyState < 1) {
+      opts.onNotice?.(tr("player.pipWaitForVideo"));
+      return;
+    }
+    const starting = !isNativePipActive();
+    setPipTargetVideo(video);
+    void Promise.resolve(toggleIosNativePip()).then((ok) => {
+      if (ok) {
+        if (starting) opts.onBeforeEnter?.();
+      } else {
+        opts.onNotice?.(tr("player.pipUnavailable"));
+      }
+    });
+    return;
+  }
+
+  if (isNativeProxyVideo(video)) {
+    opts.onNotice?.(tr("player.pipUnavailable"));
     return;
   }
 

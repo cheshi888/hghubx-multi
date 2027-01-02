@@ -21,6 +21,7 @@ import {
 } from "../../shared/model/contentPreferences";
 import { useAccount, useHistory, usePreferences, useSourceState, useToast } from "../../shared/model/store";
 import { autoLineEnabled } from "../../shared/network/autoLine";
+import { exportDanmakuConfigForLan } from "../danmaku/danmakuStore";
 import { IRefresh } from "../../shared/ui/icons";
 import { Button, Input } from "../../shared/ui/ios/controls";
 import { Loader } from "../../shared/ui/ios/effects";
@@ -86,7 +87,20 @@ export default function LanInterconnect({
     mergePeerLibraries,
     exportSourceLibraries,
   } = useAccount();
-  const { preferHevc, setPreferHevc } = usePreferences();
+  const {
+    preferHevc,
+    setPreferHevc,
+    skipIntroSecs,
+    setSkipIntroSecs,
+    skipOutroSecs,
+    setSkipOutroSecs,
+    hlsAdFilter,
+    setHlsAdFilter,
+    autoplayMode,
+    setAutoplayMode,
+    playbackPrefsUpdatedAt,
+    setPlaybackPrefsUpdatedAt,
+  } = usePreferences();
   const { activeSource, sourceState, refreshSourceState } = useSourceState();
   const toast = useToast();
   const history = useHistory(open);
@@ -136,6 +150,17 @@ export default function LanInterconnect({
       } catch { /* optional */ }
     }
 
+    let networkProxy: LanSyncPayload["networkProxy"];
+    try {
+      const px = await api.proxyState();
+      const updatedAt = typeof px.updated_at === "number" && px.updated_at > 0 ? px.updated_at : undefined;
+      if (px.mode === "custom" && px.url?.trim()) {
+        networkProxy = { mode: "custom", url: px.url.trim(), ...(updatedAt ? { updatedAt } : {}) };
+      } else if (px.mode === "system" || px.mode === "off") {
+        networkProxy = { mode: px.mode, ...(updatedAt ? { updatedAt } : {}) };
+      }
+    } catch { /* optional */ }
+
     return {
       libraries: exportSourceLibraries(ids),
       contentPrefs: {
@@ -144,24 +169,67 @@ export default function LanInterconnect({
       },
       sourceOrg: exportSourceOrganizationMap(ids),
       playbackPrefs: {
+        ...(playbackPrefsUpdatedAt > 0 ? { updatedAt: playbackPrefsUpdatedAt } : {}),
         preferHevc,
         autoLine: autoLineEnabled(),
         ...(lineBySource ? { lineBySource } : {}),
+        skipIntroSecs,
+        skipOutroSecs,
+        hlsAdFilter,
+        autoplayNext: autoplayMode !== "off",
       },
+      danmakuConfig: exportDanmakuConfigForLan(ids),
+      ...(networkProxy ? { networkProxy } : {}),
     };
-  }, [installedIds, activeSource?.id, exportSourceLibraries, contentPrefs.blockedTags, contentPrefs.pinnedTags, preferHevc]);
+  }, [
+    installedIds,
+    activeSource?.id,
+    exportSourceLibraries,
+    contentPrefs.blockedTags,
+    contentPrefs.pinnedTags,
+    preferHevc,
+    skipIntroSecs,
+    skipOutroSecs,
+    hlsAdFilter,
+    autoplayMode,
+    playbackPrefsUpdatedAt,
+  ]);
 
-  const applyIncomingSync = useCallback(async (payload: LanSyncPayload) => {
+  const applyIncomingSync = useCallback(async (
+    payload: LanSyncPayload,
+    meta?: { fromDeviceId?: string; fromName?: string; role?: "initiator" | "responder" },
+  ) => {
     const summary = await applyStandardLanSyncPayload(payload, {
       installedSourceIds: installedIds,
       activeSourceId: activeSource?.id ?? null,
       accountScope,
+      role: meta?.role,
+      playbackPrefsUpdatedAt,
+      setPlaybackPrefsUpdatedAt,
       mergePeerLibraries,
       setPreferHevc,
+      setSkipIntroSecs,
+      setSkipOutroSecs,
+      setHlsAdFilter,
+      setAutoplayNext: (on) => setAutoplayMode(on ? (autoplayMode === "playlist" ? "playlist" : "series") : "off"),
     });
     toast(summary, "ok");
     return summary;
-  }, [installedIds, activeSource?.id, accountScope, mergePeerLibraries, setPreferHevc, toast]);
+  }, [
+    installedIds,
+    activeSource?.id,
+    accountScope,
+    playbackPrefsUpdatedAt,
+    setPlaybackPrefsUpdatedAt,
+    mergePeerLibraries,
+    setPreferHevc,
+    setSkipIntroSecs,
+    setSkipOutroSecs,
+    setHlsAdFilter,
+    autoplayMode,
+    setAutoplayMode,
+    toast,
+  ]);
 
   const handleSourcesChanged = useCallback(async (ev?: { importedCount: number; fromName?: string }) => {
     notifyLanSourceChanged();
